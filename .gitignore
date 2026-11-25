@@ -8,9 +8,17 @@ venv/
 # Python cache
 __pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
 
 # VS Code
 .vscode/
 
+# macOS
+.DS_Store
+
 # Temporary files
 *.log
+
+# Hasil ekspor
+exports/
