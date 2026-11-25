@@ -17,6 +17,17 @@ def get_event_timestamp(event):
     return timestamp
 
 
+def format_timestamp(timestamp):
+    """
+    Mengubah objek timestamp menjadi string ISO-8601 yang konsisten.
+    """
+
+    if hasattr(timestamp, "isoformat"):
+        return timestamp.isoformat()
+
+    return str(timestamp)
+
+
 def calculate_case_duration(trace):
     """
     Menghitung durasi case:
