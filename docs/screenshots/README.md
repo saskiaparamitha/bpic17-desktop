@@ -1,44 +1,18 @@
-# Screenshots
+# Screenshots Aplikasi Desktop BPIC17
 
-Folder ini disediakan untuk screenshot aplikasi.
+Screenshot antarmuka aplikasi PySide6 telah dihasilkan dari aplikasi desktop aktual (`python main.py`) menggunakan event log XES sintetis (`demo_bpic17_synthetic.xes`, 3 case) karena berkas `BPI Challenge 2017.xes` belum tersedia di folder `data/`.
 
-**Status: belum ada screenshot.**
+> Catatan: Setelah `BPI Challenge 2017.xes` diletakkan di `data/`, Anda dapat mengambil ulang screenshot hasil dataset BPIC17 asli secara langsung dari menu aplikasi.
 
-Modul GUI (PySide6) belum diimplementasikan pada repository ini, sehingga belum
-ada antarmuka yang dapat diambil gambarnya. Screenshot final akan ditambahkan
-setelah integrasi GUI oleh Anggota 5 selesai.
+## Daftar Screenshot
 
-Tidak ada gambar hasil simulasi atau mockup yang disajikan sebagai tangkapan
-layar aplikasi asli.
-
-## Rencana screenshot (setelah GUI tersedia)
-
-1. Halaman impor dataset (memuat berkas XES).
-2. Overview dataset (total case, total event, rentang waktu).
-3. Hasil Exercise 11.7 A–E.
-4. Hasil Exercise 11.15 dan 11.18 beserta evidence.
-5. Hasil Exercise 11.22 beserta pasangan `O_Cancelled` → `O_Accepted`.
-6. Dialog ekspor CSV dan contoh berkas hasil ekspor.
-
-## Screenshot hasil CLI saat ini
-
-Sebagai bukti fungsionalitas tanpa GUI, keluaran CLI dapat direkam secara
-tekstual (bukan gambar):
-
-```bash
-python -m src.analysis_1122 "data/BPI Challenge 2017.xes"
-```
-
-Contoh keluaran pada log sintetis 3 case (2 case lolos, 3 pasangan):
-
-```
-File: demo.xes | Total case: 3
-
-[11.22] Case dengan minimal satu event 'O_Cancelled' yang eventually diikuti
-event 'O_Accepted' pada posisi trace yang lebih akhir (i < j, event penyela
-diperbolehkan; satu case dihitung satu kali).
-case_count = 2 dari 3 case (66.6667%)
-total pasangan pembukti: 3
-  A: 1 pasangan, posisi cancelled=[1], accepted=[3]
-  D: 2 pasangan, posisi cancelled=[1, 3], accepted=[2, 4]
-```
+1. `01_dataset_status.png` — Halaman **Dataset & Status** (impor XES, validasi atribut, jejak proses).
+2. `02_overview.png` — Halaman **Overview Log** (total case/event, frekuensi aktivitas, durasi per case, pilihan satuan & ketelitian).
+3. `03_exercise_117.png` — Halaman **Exercise 11.7 (A–E)** (ringkasan 5 sub-soal, perbedaan contains vs endpoint, daftar case).
+4. `04_exercise_115_118.png` — Halaman **Exercise 11.15 & 11.18** (filter complete-only & same-resource beserta tabel evidence).
+5. `05_exercise_1122.png` — Halaman **Exercise 11.22** (jumlah case, denominator, persentase, pasangan `O_Cancelled` → `O_Accepted`).
+6. `06a_case_explorer_1115.png` — Jejak kasus **Case Explorer** untuk bukti **Exercise 11.15**.
+7. `06b_case_explorer_1118.png` — Jejak kasus **Case Explorer** untuk bukti **Exercise 11.18**.
+8. `06c_case_explorer_1122.png` — Jejak kasus **Case Explorer** untuk bukti **Exercise 11.22** (`pair_id` & role `cancelled`/`accepted`).
+9. `07_export_csv.png` — Halaman **Ekspor CSV** beserta pratinjau tabel `bpic17_summary.csv`.
+10. `08_about_dialog.png` — Dialog **About** menampilkan versi Python, PM4Py, pandas, dan PySide6.
