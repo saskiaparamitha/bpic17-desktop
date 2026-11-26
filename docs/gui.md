@@ -62,15 +62,56 @@ Saat pengguna memuat berkas XES baru, method `_clear_all_state_for_new_file()` s
 
 ---
 
-## 5. Petunjuk Penggunaan Aplikasi
+## 5. Petunjuk Instalasi & Menjalankan Aplikasi (Untuk Anggota Lain / Komputer Baru)
 
-1. Jalankan `python main.py` dari root folder proyek (dengan `.venv` aktif).
-2. Pada halaman **1. Dataset & Status**, klik **Pilih & Muat File XES...** dan pilih file `.xes` (misalnya `data/BPI Challenge 2017.xes`).
-3. Tunggu proses impor & overview selesai (indikator progres akan berhenti dan status menjadi `Siap`).
-4. Buka halaman **2. Overview Log** untuk melihat statistik dasar, frekuensi aktivitas, dan daftar durasi per case (dapat mengatur satuan hari/jam dan ketelitian desimal).
-5. Klik **Jalankan Semua Analisis** di bilah atas (atau jalankan per halaman di halaman 3, 4, atau 5).
-6. Pada halaman **3–5**, pilih baris Case ID lalu klik **Buka Rincian Case** (atau klik ganda baris tersebut) untuk melompat ke **6. Case Explorer** dengan event bukti langsung tersorot.
-7. Buka **7. Ekspor CSV**, pilih folder tujuan, lalu klik **Ekspor CSV (Ringkasan & Case Evidence)** untuk menyimpan `bpic17_summary.csv` dan `bpic17_case_evidence.csv`.
+Berikut langkah lengkap bagi anggota tim lain setelah PR Anggota 5 di-merge ke `main`:
+
+### A. Tarik Kode Terbaru & Siapkan Environment
+
+**1. Update branch `main` lokal** (atau `git clone <URL_REPO>` jika belum pernah clone):
+```bash
+git checkout main
+git pull origin main
+```
+
+**2. Buat & aktifkan virtual environment, lalu install dependensi:**
+
+- **Windows (PowerShell):**
+  ```powershell
+  python -m venv .venv
+  .\.venv\Scripts\Activate.ps1
+  pip install -r requirements.txt
+  ```
+- **macOS / Linux:**
+  ```bash
+  python3 -m venv .venv
+  source .venv/bin/activate
+  pip install -r requirements.txt
+  ```
+
+*(Catatan: Sesuai `README.md`, pastikan versi Python mendukung wheel `cvxopt` siap pakai, misalnya Python 3.12 atau 3.14.)*
+
+### B. Siapkan Dataset BPIC17 (Lokal Saja)
+1. Unduh `BPI Challenge 2017.xes` dari 4TU.ResearchData (tautan ada di `README.md`).
+2. Letakkan di folder `data/BPI Challenge 2017.xes` (folder `data/*.xes` diabaikan oleh `.gitignore`).
+
+### C. Jalankan Aplikasi Desktop & Pengujian
+- **Menjalankan aplikasi GUI:**
+  ```bash
+  python main.py
+  ```
+- **Menjalankan seluruh unit & integration test (63 test):**
+  ```bash
+  pytest -v
+  ```
+
+### D. Alur Penggunaan di Dalam Aplikasi
+1. Pada halaman **1. Dataset & Status**, klik **Pilih & Muat File XES...** dan pilih file `.xes` (misalnya `data/BPI Challenge 2017.xes`).
+2. Tunggu proses impor & overview selesai (indikator progres akan berhenti dan status menjadi `Siap`).
+3. Buka halaman **2. Overview Log** untuk melihat statistik dasar, frekuensi aktivitas, dan daftar durasi per case (dapat mengatur satuan hari/jam dan ketelitian desimal).
+4. Klik **Jalankan Semua Analisis** di bilah atas (atau jalankan per halaman di halaman 3, 4, atau 5).
+5. Pada halaman **3–5**, pilih baris Case ID lalu klik **Buka Rincian Case** (atau klik ganda baris tersebut) untuk melompat ke **6. Case Explorer** dengan event bukti langsung tersorot.
+6. Buka **7. Ekspor CSV**, pilih folder tujuan, lalu klik **Ekspor CSV (Ringkasan & Case Evidence)** untuk menyimpan `bpic17_summary.csv` dan `bpic17_case_evidence.csv`.
 
 ---
 
@@ -82,4 +123,4 @@ Saat pengguna memuat berkas XES baru, method `_clear_all_state_for_new_file()` s
 | **Anggota 2** | Exercise 11.7 A–E & Cycle Time (F03) | `src/analysis_117.py`, `tests/test_117.py`, `docs/aturan_117.md` |
 | **Anggota 3** | Exercise 11.15 & 11.18 (F04–F05) | `src/analysis_115_118.py`, `tests/test_115_118.py`, `docs/aturan_115_118.md` |
 | **Anggota 4** | Exercise 11.22 (F06), Ekspor CSV, QA & Dokumentasi | `src/analysis_1122.py`, `src/exporter.py`, `tests/test_1122.py`, `tests/test_exporter.py`, `tests/test_integration.py`, `README.md`, `docs/aturan_1122.md`, `docs/csv_export.md`, `docs/pengujian.md` |
-| **Anggota 5** | GUI Desktop, Threading, Integrasi & Case Explorer (F07) | `main.py`, `src/main_window.py`, `src/workers.py`, `src/case_explorer.py`, `tests/test_gui.py`, `docs/gui_anggota5.md` |
+| **Anggota 5** | GUI Desktop, Threading, Integrasi & Case Explorer (F07) | `main.py`, `src/main_window.py`, `src/workers.py`, `src/case_explorer.py`, `tests/test_gui.py`, `docs/gui.md` |
