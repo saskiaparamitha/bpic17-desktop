@@ -12,7 +12,8 @@ REQUIRED_EVENT_ATTRIBUTES = [
 # Atribut tambahan yang dideteksi jika tersedia
 OPTIONAL_ATTRIBUTES = [
     "lifecycle:transition",
-    "org:resource"
+    "org:resource",
+    "org:group"
 ]
 
 
@@ -78,7 +79,7 @@ def load_xes(file_path):
 
         case_id = get_trace_case_id(trace)
 
-        if case_id is None:
+        if case_id is None or not str(case_id).strip():
             missing_case_ids.append(index + 1)
 
     if missing_case_ids:
@@ -112,7 +113,11 @@ def load_xes(file_path):
 
             for attr in REQUIRED_EVENT_ATTRIBUTES:
 
-                if event.get(attr) is None:
+                value = event.get(attr)
+
+                if value is None or (
+                    isinstance(value, str) and not value.strip()
+                ):
                     missing_event_attributes[attr] += 1
 
     if total_events == 0:
