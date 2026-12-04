@@ -17,6 +17,7 @@ from PySide6.QtCore import QThread, Signal
 from src.analysis_115_118 import run_all_115_118
 from src.analysis_117 import run_all_117
 from src.analysis_1122 import analyze_1122
+from src.alpha_miner import run_alpha_miner
 from src.contracts import AnalysisResult
 from src.data_loader import get_trace_case_id, load_xes
 from src.exporter import ExportError, export_results
@@ -190,4 +191,26 @@ class ExportWorker(QThread):
             self.status_changed.emit("Ekspor CSV selesai.")
             self.succeeded.emit(paths)
         except (ExportError, ValueError, Exception) as error:
+            self.failed.emit(str(error))
+
+class AlphaMinerWorker(QThread):
+    """Worker thread untuk menjalankan Alpha Miner tanpa membekukan GUI."""
+
+    status_changed = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, event_log: Any, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.event_log = event_log
+
+    def run(self) -> None:
+        try:
+            self.status_changed.emit("Menjalankan Alpha Miner (default)...")
+            result = run_alpha_miner(self.event_log)
+            self.status_changed.emit(
+                f"Alpha Miner selesai dalam {result['discovery_seconds']:.3f} detik."
+            )
+            self.succeeded.emit(result)
+        except Exception as error:
             self.failed.emit(str(error))
