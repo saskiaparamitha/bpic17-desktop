@@ -10,6 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pm4py
+
 from PySide6.QtCore import QThread, Signal
 
 from src.analysis_115_118 import run_all_115_118
@@ -73,17 +75,42 @@ class LoadXesWorker(QThread):
         super().__init__(parent)
         self.file_path = str(file_path)
 
+    
     def run(self) -> None:
         try:
-            self.status_changed.emit("Mengimpor file XES menggunakan PM4Py...")
+            self.status_changed.emit(
+                "Mengimpor file XES menggunakan PM4Py..."
+            )
+
+            # 1. Membaca dataset XES
             loaded = load_xes(self.file_path)
             event_log = loaded["event_log"]
 
-            self.status_changed.emit("Menghitung statistik dasar & durasi per case...")
+            # 2. Mengonversi event log menjadi DataFrame
+            self.status_changed.emit(
+                "Mengonversi event log ke DataFrame..."
+            )
+
+            dataframe = pm4py.convert_to_dataframe(event_log)
+
+            # Menyediakan DataFrame untuk fitur Event Log Filter
+            loaded["dataframe"] = dataframe
+
+            # 3. Menghitung statistik Overview
+            self.status_changed.emit(
+                "Menghitung statistik dasar dan durasi per case..."
+            )
+
             overview = generate_overview(event_log)
+
+            # 4. Menyiapkan daftar durasi setiap case
             overview_cases = build_overview_case_rows(event_log)
 
-            self.status_changed.emit("Impor dan overview selesai.")
+            # 5. Mengirim seluruh hasil ke GUI
+            self.status_changed.emit(
+                "Impor dan overview selesai."
+            )
+
             self.succeeded.emit(
                 {
                     "loaded": loaded,
@@ -91,6 +118,7 @@ class LoadXesWorker(QThread):
                     "overview_cases": overview_cases,
                 }
             )
+
         except Exception as error:
             self.failed.emit(str(error))
 

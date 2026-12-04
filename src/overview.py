@@ -1,5 +1,6 @@
 
 from collections import Counter
+from src.data_loader import get_trace_case_id
 
 
 def get_event_timestamp(event):
@@ -55,25 +56,18 @@ def calculate_case_duration(trace):
 def get_case_trace(event_log, case_id):
     """
     Mengambil trace berdasarkan Case ID.
-    Pencarian dilakukan menggunakan atribut trace.
+    Menggunakan helper dari data_loader.py agar
+    identifikasi Case ID konsisten.
     """
+
+    if case_id is None or not str(case_id).strip():
+        return None
 
     target_id = str(case_id).strip()
 
     for trace in event_log:
+        current_id = get_trace_case_id(trace)
 
-        # Mengambil Case ID dari atribut trace
-        current_id = trace.attributes.get(
-            "concept:name"
-        )
-
-        # Alternatif nama atribut
-        if current_id is None:
-            current_id = trace.attributes.get(
-                "case:concept:name"
-            )
-
-        # Membandingkan Case ID
         if (
             current_id is not None
             and str(current_id).strip() == target_id
@@ -83,11 +77,13 @@ def get_case_trace(event_log, case_id):
     return None
 
 
-
 def generate_overview(event_log):
     """
-Menghasilkan statistik dasar event log.
+    Menghasilkan statistik dasar event log.
     """
+
+    if event_log is None:
+        raise ValueError("Event log tidak boleh None.")
 
     total_cases = len(event_log)
 
