@@ -54,8 +54,10 @@ from PySide6.QtWidgets import (
 
 from src.case_explorer import CaseExplorerWidget
 from src.contracts import AnalysisResult
+from src.event_log_filter import EventLogFilterWidget
 from src.exporter import build_summary_rows
 from src.overview import format_timestamp
+from src.petri_net_visualizer import PetriNetVisualizerWidget
 from src.workers import AnalysisWorker, ExportWorker, LoadXesWorker
 
 APP_TITLE = "BPIC17 Event Log Analyzer — Process Mining (Bab 11 FBPM)"
@@ -333,6 +335,8 @@ class MainWindow(QMainWindow):
     PAGE_1122 = 4
     PAGE_EXPLORER = 5
     PAGE_EXPORT = 6
+    PAGE_PETRI_NET = 7
+    PAGE_FILTER = 8
 
     def __init__(self) -> None:
         super().__init__()
@@ -346,6 +350,7 @@ class MainWindow(QMainWindow):
         self._overview_data: dict[str, Any] | None = None
         self._overview_cases: list[dict[str, Any]] = []
         self._analysis_results: dict[str, AnalysisResult] = {}
+        self._petri_net_results: dict[str, dict[str, Any]] = {}
         self._active_worker: Any = None
         self._current_117_code: str = "11.7A"
 
@@ -426,6 +431,8 @@ class MainWindow(QMainWindow):
             "5. Exercise 11.22",
             "6. Case Explorer",
             "7. Ekspor CSV",
+            "8. Visualisasi Petri Net",
+            "9. Filter Event Log",
         ]
         for label in nav_items:
             self.sidebar.addItem(QListWidgetItem(label))
@@ -441,6 +448,8 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_1122_page())
         self.stack.addWidget(self._build_explorer_page())
         self.stack.addWidget(self._build_export_page())
+        self.stack.addWidget(self._build_petri_net_page())
+        self.stack.addWidget(self._build_filter_page())
 
         stack_wrapper = QWidget()
         stack_layout = QVBoxLayout(stack_wrapper)
@@ -1054,6 +1063,55 @@ class MainWindow(QMainWindow):
 
         return page
 
+    def _build_petri_net_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        intro = QLabel(
+            "F10 menerima objek hasil discovery dari Anggota 2/3. "
+            "Halaman ini tidak menjalankan ulang Alpha Miner atau Inductive Miner."
+        )
+        intro.setObjectName("InfoBanner")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.petri_net_visualizer = PetriNetVisualizerWidget()
+        self.petri_net_visualizer.render_failed.connect(
+            lambda message: self._append_log(f"ERROR render Petri Net: {message}")
+        )
+        layout.addWidget(self.petri_net_visualizer, stretch=1)
+        return page
+
+    def _build_filter_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        intro = QLabel(
+            "Filter event log general-purpose berdasarkan aktivitas, case ID, "
+            "atribut event, dan rentang waktu tanpa mengubah event log asli."
+        )
+        intro.setObjectName("InfoBanner")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.event_log_filter = EventLogFilterWidget()
+        layout.addWidget(self.event_log_filter, stretch=1)
+        return page
+
+    def set_petri_net_result(
+        self,
+        result: dict[str, Any],
+        algorithm: str | None = None,
+    ) -> bool:
+        """Terima dan tampilkan satu hasil discovery ``net``, ``im``, ``fm``."""
+        label = algorithm or str(result.get("algorithm") or "Petri Net")
+        self._petri_net_results[label] = result
+        self.sidebar.setCurrentRow(self.PAGE_PETRI_NET)
+        return self.petri_net_visualizer.set_discovery_result(result, label)
+
+    def set_petri_net_results(self, results: dict[str, dict[str, Any]]) -> None:
+        """Simpan beberapa hasil discovery; tampilkan model pertama yang valid."""
+        self._petri_net_results = dict(results)
+        for algorithm, result in results.items():
+            if self.set_petri_net_result(result, algorithm):
+                return
+
     # ------------------------------------------------------------------
     # Logging & State Helpers
     # ------------------------------------------------------------------
@@ -1141,6 +1199,7 @@ class MainWindow(QMainWindow):
         self._overview_data = None
         self._overview_cases = []
         self._analysis_results = {}
+        self._petri_net_results = {}
         self.dataset_error_banner.setVisible(False)
         self.dataset_error_banner.setText("")
         self.active_dataset_label.setText("Dataset aktif: memuat berkas...")
@@ -1156,6 +1215,8 @@ class MainWindow(QMainWindow):
         self._refresh_115_118_ui()
         self._refresh_1122_ui()
         self._refresh_export_ui()
+        self.petri_net_visualizer.clear_model()
+        self.event_log_filter.clear()
 
     def _on_worker_status(self, msg: str) -> None:
         self.status_badge.setText(msg)
@@ -1176,6 +1237,7 @@ class MainWindow(QMainWindow):
         self._loaded_info = loaded
         self._overview_data = overview
         self._overview_cases = overview_cases
+        self.event_log_filter.set_dataframe(loaded.get("dataframe"))
 
         self.dataset_error_banner.setVisible(False)
         self.active_dataset_label.setText(
@@ -1349,6 +1411,9 @@ class MainWindow(QMainWindow):
     def reset_all_analyses(self) -> None:
         """Mereset seluruh hasil analisis tanpa perlu membuka ulang file XES."""
         self._analysis_results.clear()
+        self._petri_net_results.clear()
+        self.petri_net_visualizer.clear_model()
+        self.event_log_filter.clear()
         self.case_explorer.clear_results()
         self._refresh_117_ui()
         self._refresh_115_118_ui()
