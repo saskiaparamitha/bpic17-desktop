@@ -10,11 +10,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pm4py
+
 from PySide6.QtCore import QThread, Signal
 
 from src.analysis_115_118 import run_all_115_118
 from src.analysis_117 import run_all_117
 from src.analysis_1122 import analyze_1122
+from src.alpha_miner import run_alpha_miner
 from src.contracts import AnalysisResult
 from src.data_loader import get_trace_case_id, load_xes
 from src.exporter import ExportError, export_results
@@ -73,17 +76,42 @@ class LoadXesWorker(QThread):
         super().__init__(parent)
         self.file_path = str(file_path)
 
+    
     def run(self) -> None:
         try:
-            self.status_changed.emit("Mengimpor file XES menggunakan PM4Py...")
+            self.status_changed.emit(
+                "Mengimpor file XES menggunakan PM4Py..."
+            )
+
+            # 1. Membaca dataset XES
             loaded = load_xes(self.file_path)
             event_log = loaded["event_log"]
 
-            self.status_changed.emit("Menghitung statistik dasar & durasi per case...")
+            # 2. Mengonversi event log menjadi DataFrame
+            self.status_changed.emit(
+                "Mengonversi event log ke DataFrame..."
+            )
+
+            dataframe = pm4py.convert_to_dataframe(event_log)
+
+            # Menyediakan DataFrame untuk fitur Event Log Filter
+            loaded["dataframe"] = dataframe
+
+            # 3. Menghitung statistik Overview
+            self.status_changed.emit(
+                "Menghitung statistik dasar dan durasi per case..."
+            )
+
             overview = generate_overview(event_log)
+
+            # 4. Menyiapkan daftar durasi setiap case
             overview_cases = build_overview_case_rows(event_log)
 
-            self.status_changed.emit("Impor dan overview selesai.")
+            # 5. Mengirim seluruh hasil ke GUI
+            self.status_changed.emit(
+                "Impor dan overview selesai."
+            )
+
             self.succeeded.emit(
                 {
                     "loaded": loaded,
@@ -91,6 +119,7 @@ class LoadXesWorker(QThread):
                     "overview_cases": overview_cases,
                 }
             )
+
         except Exception as error:
             self.failed.emit(str(error))
 
@@ -162,4 +191,26 @@ class ExportWorker(QThread):
             self.status_changed.emit("Ekspor CSV selesai.")
             self.succeeded.emit(paths)
         except (ExportError, ValueError, Exception) as error:
+            self.failed.emit(str(error))
+
+class AlphaMinerWorker(QThread):
+    """Worker thread untuk menjalankan Alpha Miner tanpa membekukan GUI."""
+
+    status_changed = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, event_log: Any, parent: Any = None) -> None:
+        super().__init__(parent)
+        self.event_log = event_log
+
+    def run(self) -> None:
+        try:
+            self.status_changed.emit("Menjalankan Alpha Miner (default)...")
+            result = run_alpha_miner(self.event_log)
+            self.status_changed.emit(
+                f"Alpha Miner selesai dalam {result['discovery_seconds']:.3f} detik."
+            )
+            self.succeeded.emit(result)
+        except Exception as error:
             self.failed.emit(str(error))
