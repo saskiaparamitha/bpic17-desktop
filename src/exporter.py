@@ -1,19 +1,20 @@
 """
-Modul ekspor hasil analisis BPIC17 ke CSV.
+Modul ekspor hasil analisis dan filter event log ke CSV (UTF-8-SIG rapi untuk Excel).
 
-Modul ini menyediakan dua keluaran:
-
-1. Summary results (`bpic17_summary.csv`): satu baris per AnalysisResult.
-2. Case & evidence (`bpic17_case_evidence.csv`): satu baris per case, dengan
+Menyediakan dua keluaran standar:
+1. Summary results (`<prefix>_summary.csv`): satu baris per AnalysisResult.
+2. Case & evidence (`<prefix>_case_evidence.csv`): satu baris per case, dengan
    kolom evidence dan detail per case terserialisasi sebagai JSON.
 
-Seluruh fungsi menerima AnalysisResult dari `src/contracts.py` apa adanya dan
-tidak mengubah isi hasil analisis.
+Default nama berkas tetap `bpic17_summary.csv` dan `bpic17_case_evidence.csv`
+agar kompatibel penuh dengan pengujian Tahap 1, namun mendukung `file_prefix`
+dinamis sesuai nama dataset aktif pada aplikasi general-purpose.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -49,6 +50,16 @@ class ExportError(RuntimeError):
     """Kegagalan saat menulis berkas CSV hasil ekspor."""
 
 
+def sanitize_file_prefix(name: str) -> str:
+    """Membersihkan nama berkas dataset menjadi prefiks nama file CSV yang aman."""
+    stem = Path(name).name
+    for suffix in (".xes.gz", ".xes", ".gz"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", stem).strip("_").lower()
+    return cleaned or "event_log"
+
+
 def _is_missing(value: Any) -> bool:
     """Mendeteksi nilai kosong termasuk None, NaN, dan NaT tanpa error."""
     if value is None:
@@ -71,8 +82,6 @@ def _to_json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple, set)):
         return [_to_json_safe(item) for item in value]
     if hasattr(value, "item") and callable(value.item):
-        # Scalar numpy (np.int64, np.float64, np.bool_) -> tipe Python native,
-        # agar angka tetap numerik dan boolean tetap boolean di JSON.
         return _to_json_safe(value.item())
     if isinstance(value, (str, int, float, bool)):
         return value
@@ -80,12 +89,7 @@ def _to_json_safe(value: Any) -> Any:
 
 
 def _normalize_results(results: Any) -> list[dict[str, Any]]:
-    """
-    Menormalkan bentuk masukan menjadi daftar AnalysisResult.
-
-    Menerima satu AnalysisResult, list AnalysisResult, atau dict
-    (mis. keluaran run_all_117 / run_all_115_118).
-    """
+    """Menormalkan masukan menjadi daftar AnalysisResult."""
     if isinstance(results, dict):
         if "exercise_code" in results:
             candidates: list[Any] = [results]
@@ -110,7 +114,7 @@ def _normalize_results(results: Any) -> list[dict[str, Any]]:
         if missing:
             label = item.get("exercise_code", "<tanpa exercise_code>")
             raise ValueError(
-                f"AnalysisResult untuk exercise '{label}' tidak lengkap; "
+                f"AnalysisResult untuk '{label}' tidak lengkap; "
                 f"key yang hilang: {', '.join(missing)}."
             )
         normalized.append(item)
@@ -237,16 +241,25 @@ def export_case_evidence_csv(
 def export_results(
     results: Any,
     output_dir: str | Path = ".",
+    *,
+    file_prefix: str | None = None,
 ) -> dict[str, Path]:
     """
     Mengekspor kedua CSV sekaligus ke dalam satu direktori tujuan.
 
-    Mengembalikan dictionary berisi path summary dan case evidence.
+    Jika `file_prefix` diberikan (misal nama dataset aktif), nama file menjadi
+    `<prefix>_summary.csv` dan `<prefix>_case_evidence.csv`.
     """
     directory = Path(output_dir)
+    if file_prefix:
+        safe = sanitize_file_prefix(file_prefix)
+        summary_name = f"{safe}_summary.csv"
+        evidence_name = f"{safe}_case_evidence.csv"
+    else:
+        summary_name = DEFAULT_SUMMARY_FILENAME
+        evidence_name = DEFAULT_EVIDENCE_FILENAME
+
     return {
-        "summary": export_summary_csv(results, directory / DEFAULT_SUMMARY_FILENAME),
-        "case_evidence": export_case_evidence_csv(
-            results, directory / DEFAULT_EVIDENCE_FILENAME
-        ),
+        "summary": export_summary_csv(results, directory / summary_name),
+        "case_evidence": export_case_evidence_csv(results, directory / evidence_name),
     }

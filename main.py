@@ -1,5 +1,5 @@
 """
-Entry point aplikasi desktop BPIC17 Event Log Analyzer.
+Entry point aplikasi desktop Process Mining Workbench (General-Purpose ala Disco).
 
 Jalankan langsung dari root repository tanpa mengubah source code:
     python main.py
@@ -17,8 +17,8 @@ from src.main_window import APP_TITLE, MainWindow
 
 def _apply_light_palette(app: QApplication) -> None:
     """
-    Mengunci gaya Fusion dan palet warna terang agar teks tidak menjadi putih
-    di atas latar terang saat OS (mis. Windows 11) memakai Dark Mode.
+    Mengunci gaya Fusion dan palet warna terang agar teks tetap terbaca jelas
+    saat sistem operasi (mis. Windows 11) memakai Dark Mode.
     """
     app.setStyle("Fusion")
     palette = QPalette()
