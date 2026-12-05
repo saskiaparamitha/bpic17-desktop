@@ -114,7 +114,7 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
 
     # 0. Pastikan Sidebar tidak memakai menu bernomor soal "Exercise"
     nav_texts = [win.sidebar.item(i).text() for i in range(win.sidebar.count())]
-    assert len(nav_texts) == 7  # 6 menu Tahap 1 + Visualisasi Petri Net (F10)
+    assert len(nav_texts) == 8  # 6 menu Tahap 1 + Process Discovery/Petri Net (F09-F10) + Evaluasi (F11-F12)
     assert all("Exercise" not in txt for txt in nav_texts)
 
     # 1. Uji impor file rusak -> pesan error jelas, tidak crash
@@ -207,9 +207,27 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
     win.discovery_model_combo.setCurrentText("Alpha Miner")
     assert win.get_active_discovery_result()["algorithm"] == "Alpha Miner"
 
+    # 6.6. Jalankan Evaluasi Soundness & Kualitas Model (F11-F12) pada kedua model
+    assert win.eval_model_combo.count() == 2
+    win.evaluate_all_models_from_gui()
+    _wait_until(
+        qapp,
+        lambda: win._active_worker is None and len(win.get_evaluation_results()) == 2,
+    )
+    eval_map = win.get_evaluation_results()
+    assert set(eval_map.keys()) == {"Alpha Miner", "Inductive Miner"}
+    assert win.table_eval_comparison.rowCount() == 2
+
+    # Berpindah ke Inductive Miner pada halaman Evaluasi -> KPI Soundness terbaca
+    win.eval_model_combo.setCurrentText("Inductive Miner")
+    assert win.eval_soundness_val.text() == "Sound"
+    assert win.eval_fitness_val.text() != "N/A"
+    assert "Ringkasan & Interpretasi Hasil" in win.eval_details_box.toPlainText()
+
     # Kegagalan discovery menghapus model algoritma tsb dan menampilkan banner error
     win._on_discovery_failed("Alpha Miner", "simulasi gagal")
     assert "Alpha Miner" not in win.get_discovery_results()
+    assert "Alpha Miner" not in win.get_evaluation_results()
     assert win.discovery_error_banner.isVisible()
     assert "simulasi gagal" in win.discovery_error_banner.text()
 
@@ -218,6 +236,7 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
     _wait_until(qapp, lambda: win._active_worker is None and win._prepared_info is not None)
     assert len(win._saved_snapshots) == 0
     assert len(win.get_discovery_results()) == 0
+    assert len(win.get_evaluation_results()) == 0
     assert win.get_active_discovery_result() is None
     assert win.ds_cases_val.text() == "1"
     assert win.ds_activities_val.text() == "2"

@@ -18,10 +18,11 @@ from src.alpha_miner import run_alpha_miner
 from src.analysis_115_118 import run_all_115_118
 from src.analysis_117 import run_all_117
 from src.analysis_1122 import analyze_1122
-from src.contracts import AnalysisResult, FilterRule
+from src.contracts import AnalysisResult, DiscoveryResult, FilterRule
 from src.data_loader import get_trace_case_id, load_xes
 from src.disco_filters import apply_filter_chain
 from src.exporter import ExportError, export_results
+from src.model_evaluation import evaluate_all_models
 from src.overview import (
     calculate_case_duration,
     extract_trace_variants,
@@ -327,5 +328,35 @@ class AlphaMinerWorker(QThread):
                 f"Alpha Miner selesai dalam {result['discovery_seconds']:.3f} detik."
             )
             self.succeeded.emit(result)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class ModelEvaluationWorker(QThread):
+    """Worker thread untuk mengevaluasi soundness (F11) & kualitas model (F12) di latar belakang."""
+
+    status_changed = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        discovery_results: dict[str, DiscoveryResult],
+        event_log: Any,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.discovery_results = dict(discovery_results)
+        self.event_log = event_log
+
+    def run(self) -> None:
+        try:
+            labels = ", ".join(self.discovery_results.keys())
+            self.status_changed.emit(
+                f"Mengevaluasi soundness & metrik kualitas ({labels})..."
+            )
+            evaluations = evaluate_all_models(self.discovery_results, self.event_log)
+            self.status_changed.emit("Evaluasi soundness & kualitas model selesai.")
+            self.succeeded.emit(evaluations)
         except Exception as error:
             self.failed.emit(str(error))

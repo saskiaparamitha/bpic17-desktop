@@ -9,6 +9,7 @@ Struktur Navigasi Sidebar Kiri (tanpa tab bernomor Exercise):
 5. Filter Log            (6 Mode Filter Case-Level Asli Disco + Rantai Filter + Snapshot Eksperimen)
 6. Ekspor Data           (Ekspor CSV Ringkasan & Case Evidence sesuai dataset/filter aktif)
 7. Process Discovery & Petri Net (F09 Alpha & Inductive Miner + F10 Visualisasi Petri Net)
+8. Soundness & Kualitas Model    (F11 Soundness + F12 Fitness, Precision, Generalization, Simplicity)
 """
 
 from __future__ import annotations
@@ -58,12 +59,17 @@ from src.case_explorer import CaseExplorerWidget
 from src.contracts import (
     AnalysisResult,
     FilterRule,
+    ModelEvaluationResult,
     PreparedLogInfo,
     create_filter_rule,
 )
 from src.disco_filters import FILTER_TYPE_LABELS, describe_filter_rule
 from src.exporter import build_summary_rows, sanitize_file_prefix
 from src.inductive_miner import InductiveMinerWorker
+from src.model_evaluation import (
+    build_interpretation_notes,
+    export_evaluation_csv,
+)
 from src.overview import format_timestamp
 from src.petri_net_visualizer import PetriNetVisualizerWidget
 from src.preprocessing import get_environment_info
@@ -73,6 +79,7 @@ from src.workers import (
     DiscoFilterWorker,
     ExportWorker,
     LoadXesWorker,
+    ModelEvaluationWorker,
     PrepareLogWorker,
 )
 
@@ -393,6 +400,7 @@ class MainWindow(QMainWindow):
     PAGE_FILTER = 4
     PAGE_EXPORT = 5
     PAGE_PETRI_NET = 6
+    PAGE_EVALUATION = 7
 
     def __init__(self) -> None:
         super().__init__()
@@ -410,6 +418,7 @@ class MainWindow(QMainWindow):
         self._variants: list[dict[str, Any]] = []
         self._dfg_stats: dict[str, Any] | None = None
         self._petri_net_results: dict[str, dict[str, Any]] = {}
+        self._evaluation_results: dict[str, ModelEvaluationResult] = {}
 
         # State filter & snapshot ekspor
         self._pending_filter_rules: list[FilterRule] = []
@@ -509,6 +518,7 @@ class MainWindow(QMainWindow):
             "5. Filter Log",
             "6. Ekspor Data",
             "7. Process Discovery & Petri Net",
+            "8. Soundness & Kualitas Model",
         ]
         for label in nav_items:
             self.sidebar.addItem(QListWidgetItem(label))
@@ -543,6 +553,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_filter_page())
         self.stack.addWidget(self._build_export_page())
         self.stack.addWidget(self._build_petri_net_page())
+        self.stack.addWidget(self._build_evaluation_page())
 
         stack_wrapper = QWidget()
         stack_layout = QVBoxLayout(stack_wrapper)
@@ -1240,6 +1251,10 @@ class MainWindow(QMainWindow):
         self.btn_clear_discovery = QPushButton("Reset Model")
         self.btn_clear_discovery.clicked.connect(self.clear_discovery_results)
         btn_row.addWidget(self.btn_clear_discovery)
+
+        self.btn_go_eval = QPushButton("Evaluasi Model (F11–F12) →")
+        self.btn_go_eval.clicked.connect(lambda: self.sidebar.setCurrentRow(self.PAGE_EVALUATION))
+        btn_row.addWidget(self.btn_go_eval)
         btn_row.addStretch()
         ctrl_v.addLayout(btn_row)
 
@@ -1381,6 +1396,7 @@ class MainWindow(QMainWindow):
 
     def _on_discovery_succeeded(self, result: dict[str, Any]) -> None:
         label = str(result.get("algorithm") or "Petri Net")
+        self._evaluation_results.pop(label, None)
         ok = self.set_petri_net_result(result, label)
         if ok:
             self._append_log(
@@ -1392,7 +1408,10 @@ class MainWindow(QMainWindow):
     def _on_discovery_failed(self, algorithm_label: str, error_msg: str) -> None:
         # Pastikan hasil sebelumnya tidak ditampilkan seolah-olah hasil baru saat gagal
         self._petri_net_results.pop(algorithm_label, None)
+        self._evaluation_results.pop(algorithm_label, None)
         self._sync_discovery_combo()
+        self._sync_eval_combo()
+        self._refresh_evaluation_display()
         if self._petri_net_results:
             fallback_label = self.discovery_model_combo.currentText()
             self._on_discovery_model_selected(fallback_label)
@@ -1419,6 +1438,7 @@ class MainWindow(QMainWindow):
             "atau Inductive Miner pada event log aktif yang sama."
         )
         self.petri_net_visualizer.clear_model()
+        self.clear_evaluation_results()
         self._update_action_states()
 
     def get_discovery_results(self) -> dict[str, dict[str, Any]]:
@@ -1438,6 +1458,7 @@ class MainWindow(QMainWindow):
         label = algorithm or str(result.get("algorithm") or "Petri Net")
         self._petri_net_results[label] = result
         self._sync_discovery_combo(preferred_label=label)
+        self._sync_eval_combo(preferred_label=label)
         self.discovery_error_banner.setVisible(False)
         self.discovery_meta_label.setText(self._format_discovery_meta_text(result))
         self.sidebar.setCurrentRow(self.PAGE_PETRI_NET)
@@ -1449,9 +1470,395 @@ class MainWindow(QMainWindow):
         """Simpan beberapa hasil discovery; tampilkan model pertama yang valid."""
         self._petri_net_results = dict(results)
         self._sync_discovery_combo()
+        self._sync_eval_combo()
         for algorithm, result in results.items():
             if self.set_petri_net_result(result, algorithm):
                 return
+
+    # ------------------------------------------------------------------
+    # Page 8: Soundness & Kualitas Model (F11–F12)
+    # ------------------------------------------------------------------
+
+    def _build_evaluation_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("CardFrame")
+        ctrl_v = QVBoxLayout(ctrl_card)
+        ctrl_v.setContentsMargins(12, 10, 12, 10)
+        ctrl_v.setSpacing(8)
+
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(QLabel("Model Dievaluasi:"))
+        self.eval_model_combo = QComboBox()
+        self.eval_model_combo.setMinimumWidth(190)
+        self.eval_model_combo.currentTextChanged.connect(self._on_eval_model_selected)
+        btn_row.addWidget(self.eval_model_combo)
+
+        self.btn_eval_selected = QPushButton("Evaluasi Model Dipilih")
+        self.btn_eval_selected.setObjectName("PrimaryBtn")
+        self.btn_eval_selected.clicked.connect(self.evaluate_selected_model)
+        btn_row.addWidget(self.btn_eval_selected)
+
+        self.btn_eval_all = QPushButton("Evaluasi Semua Model")
+        self.btn_eval_all.setObjectName("PrimaryBtn")
+        self.btn_eval_all.clicked.connect(self.evaluate_all_models_from_gui)
+        btn_row.addWidget(self.btn_eval_all)
+
+        self.btn_clear_eval = QPushButton("Reset Evaluasi")
+        self.btn_clear_eval.clicked.connect(self.clear_evaluation_results)
+        btn_row.addWidget(self.btn_clear_eval)
+
+        self.btn_export_eval_csv = QPushButton("Ekspor Evaluasi (CSV)")
+        self.btn_export_eval_csv.clicked.connect(self.export_evaluation_results_csv)
+        btn_row.addWidget(self.btn_export_eval_csv)
+        btn_row.addStretch()
+        ctrl_v.addLayout(btn_row)
+
+        self.eval_meta_label = QLabel(
+            "Jalankan Alpha Miner atau Inductive Miner pada menu '7. Process Discovery & Petri Net' "
+            "terlebih dahulu, lalu evaluasi Soundness & 4 metrik kualitas pada event log aktif yang sama."
+        )
+        self.eval_meta_label.setObjectName("SubtleMeta")
+        self.eval_meta_label.setWordWrap(True)
+        self.eval_meta_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ctrl_v.addWidget(self.eval_meta_label)
+
+        self.eval_error_banner = QLabel("")
+        self.eval_error_banner.setObjectName("ErrorBanner")
+        self.eval_error_banner.setWordWrap(True)
+        self.eval_error_banner.setVisible(False)
+        ctrl_v.addWidget(self.eval_error_banner)
+        layout.addWidget(ctrl_card)
+
+        # 5 KPI Cards untuk model yang sedang dipilih (F11 Soundness + F12 4 Dimensi Kualitas)
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        c1, self.eval_soundness_val = _make_kpi_card("Soundness (F11)", "-")
+        c2, self.eval_fitness_val = _make_kpi_card("Fitness (log_fitness)", "-")
+        c3, self.eval_precision_val = _make_kpi_card("Precision (TBR)", "-")
+        c4, self.eval_gen_val = _make_kpi_card("Generalization (TBR)", "-")
+        c5, self.eval_simp_val = _make_kpi_card("Simplicity (Arc Degree)", "-")
+        for card in (c1, c2, c3, c4, c5):
+            kpi_row.addWidget(card)
+        layout.addLayout(kpi_row)
+
+        # Splitter vertikal: Tabel Perbandingan Model vs Diagnostik & Interpretasi
+        splitter = QSplitter(Qt.Orientation.Vertical)
+
+        comp_card = QFrame()
+        comp_card.setObjectName("CardFrame")
+        comp_v = QVBoxLayout(comp_card)
+        comp_v.setContentsMargins(10, 10, 10, 10)
+        comp_title = QLabel("Perbandingan Hasil Evaluasi Model (Alpha Miner vs Inductive Miner)")
+        comp_title.setStyleSheet("font-weight: bold;")
+        comp_v.addWidget(comp_title)
+
+        self.table_eval_comparison = QTableWidget(0, 10)
+        self.table_eval_comparison.setHorizontalHeaderLabels(
+            [
+                "Model",
+                "Parameter",
+                "Data (Cases / Events)",
+                "Discovery (s)",
+                "PM4Py",
+                "Soundness",
+                "Fitness",
+                "Precision",
+                "Generalization",
+                "Simplicity",
+            ]
+        )
+        _configure_readonly_table(self.table_eval_comparison)
+        self.table_eval_comparison.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table_eval_comparison.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        for col in range(2, 10):
+            self.table_eval_comparison.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents
+            )
+        self.table_eval_comparison.itemSelectionChanged.connect(self._on_eval_table_selected)
+        comp_v.addWidget(self.table_eval_comparison)
+        splitter.addWidget(comp_card)
+
+        detail_card = QFrame()
+        detail_card.setObjectName("CardFrame")
+        detail_v = QVBoxLayout(detail_card)
+        detail_v.setContentsMargins(10, 10, 10, 10)
+        detail_title = QLabel("Diagnostik Soundness, Alasan N/A, & Catatan Interpretasi")
+        detail_title.setStyleSheet("font-weight: bold;")
+        detail_v.addWidget(detail_title)
+
+        self.eval_details_box = QTextEdit()
+        self.eval_details_box.setReadOnly(True)
+        detail_v.addWidget(self.eval_details_box)
+        splitter.addWidget(detail_card)
+
+        splitter.setSizes([240, 270])
+        layout.addWidget(splitter, stretch=1)
+        return page
+
+    def _sync_eval_combo(self, preferred_label: str | None = None) -> None:
+        if not hasattr(self, "eval_model_combo"):
+            return
+        current = preferred_label or self.eval_model_combo.currentText()
+        self.eval_model_combo.blockSignals(True)
+        try:
+            self.eval_model_combo.clear()
+            for label in self._petri_net_results:
+                self.eval_model_combo.addItem(label)
+            if current and current in self._petri_net_results:
+                self.eval_model_combo.setCurrentText(current)
+        finally:
+            self.eval_model_combo.blockSignals(False)
+        self._refresh_evaluation_display()
+
+    def _on_eval_model_selected(self, label: str) -> None:
+        self._refresh_evaluation_display()
+
+    def _on_eval_table_selected(self) -> None:
+        label = _selected_first_col_text(self.table_eval_comparison)
+        if label and label in self._petri_net_results:
+            if self.eval_model_combo.currentText() != label:
+                self.eval_model_combo.setCurrentText(label)
+
+    def evaluate_selected_model(self) -> None:
+        """Menjalankan evaluasi F11–F12 untuk model yang sedang dipilih di dropdown."""
+        label = self.eval_model_combo.currentText().strip()
+        if not label or label not in self._petri_net_results:
+            QMessageBox.warning(
+                self,
+                "Model Belum Tersedia",
+                "Jalankan Alpha Miner atau Inductive Miner terlebih dahulu.",
+            )
+            return
+        self.evaluate_models([label])
+
+    def evaluate_all_models_from_gui(self) -> None:
+        """Menjalankan evaluasi F11–F12 untuk seluruh model discovery yang tersimpan."""
+        if not self._petri_net_results:
+            QMessageBox.warning(
+                self,
+                "Model Belum Tersedia",
+                "Jalankan Alpha Miner atau Inductive Miner terlebih dahulu.",
+            )
+            return
+        self.evaluate_models(list(self._petri_net_results.keys()))
+
+    def evaluate_models(self, labels: list[str] | None = None) -> None:
+        """Memulai ModelEvaluationWorker pada event log aktif yang sama dengan discovery."""
+        if self._prepared_info is None or self._active_event_log is None:
+            QMessageBox.warning(
+                self,
+                "Dataset Belum Dimuat",
+                "Muat file XES terlebih dahulu sebelum menjalankan evaluasi model.",
+            )
+            return
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+
+        target_labels = labels or list(self._petri_net_results.keys())
+        targets = {
+            lbl: self._petri_net_results[lbl]
+            for lbl in target_labels
+            if lbl in self._petri_net_results
+        }
+        if not targets:
+            QMessageBox.warning(
+                self,
+                "Model Tidak Ditemukan",
+                "Belum ada hasil discovery yang siap dievaluasi.",
+            )
+            return
+
+        self.eval_error_banner.setVisible(False)
+        self._append_log(f"Memulai evaluasi Soundness & Kualitas Model: {', '.join(targets.keys())}...")
+        self._set_busy(True, "Mengevaluasi model...")
+
+        worker = ModelEvaluationWorker(targets, self._active_event_log, parent=self)
+        worker.status_changed.connect(self._on_worker_status)
+        worker.succeeded.connect(self._on_evaluation_succeeded)
+        worker.failed.connect(self._on_evaluation_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._active_worker = worker
+        worker.start()
+
+    def _on_evaluation_succeeded(self, evaluations: dict[str, ModelEvaluationResult]) -> None:
+        self._evaluation_results.update(evaluations)
+        self.eval_error_banner.setVisible(False)
+        self._refresh_evaluation_display()
+        self._update_action_states()
+        for label, ev in evaluations.items():
+            self._append_log(
+                f"Evaluasi {label}: Soundness={ev['soundness']['display']}, "
+                f"Fitness={ev['fitness']['display']}, Precision={ev['precision']['display']}, "
+                f"Gen={ev['generalization']['display']}, Simp={ev['simplicity']['display']}"
+            )
+
+    def _on_evaluation_failed(self, error_msg: str) -> None:
+        self.eval_error_banner.setText(f"Evaluasi model gagal: {error_msg}")
+        self.eval_error_banner.setVisible(True)
+        self._append_log(f"ERROR evaluasi model: {error_msg}")
+        QMessageBox.critical(self, "Kesalahan Evaluasi Model", error_msg)
+
+    def clear_evaluation_results(self) -> None:
+        """Menghapus hasil evaluasi F11–F12 saat ini tanpa menghapus model discovery."""
+        self._evaluation_results.clear()
+        if hasattr(self, "eval_error_banner"):
+            self.eval_error_banner.setVisible(False)
+            self.eval_error_banner.setText("")
+        self._refresh_evaluation_display()
+        if hasattr(self, "btn_clear_eval"):
+            self._update_action_states()
+
+    def get_evaluation_results(self) -> dict[str, ModelEvaluationResult]:
+        """Mengembalikan salinan hasil evaluasi model tersimpan."""
+        return dict(self._evaluation_results)
+
+    def _refresh_evaluation_display(self) -> None:
+        if not hasattr(self, "table_eval_comparison"):
+            return
+
+        selected_label = self.eval_model_combo.currentText().strip()
+        active_ev = self._evaluation_results.get(selected_label)
+
+        if active_ev is not None:
+            self.eval_soundness_val.setText(active_ev["soundness"]["display"])
+            self.eval_fitness_val.setText(active_ev["fitness"]["display"])
+            self.eval_precision_val.setText(active_ev["precision"]["display"])
+            self.eval_gen_val.setText(active_ev["generalization"]["display"])
+            self.eval_simp_val.setText(active_ev["simplicity"]["display"])
+            scope_txt = (
+                f"Subset ({active_ev['subset_note'] or 'aktif'})"
+                if active_ev.get("is_subset")
+                else "Full Log"
+            )
+            self.eval_meta_label.setText(
+                f"Model: {active_ev['algorithm']} | Parameter: {active_ev['parameters']} | "
+                f"Data: {active_ev['num_cases']:,} cases, {active_ev['num_events']:,} events ({scope_txt}) | "
+                f"PM4Py: {active_ev['pm4py_version']} | Discovery: {active_ev['discovery_seconds']:.4f}s | "
+                f"Evaluasi: {active_ev['evaluation_seconds']:.4f}s"
+            )
+        else:
+            for lbl in (
+                self.eval_soundness_val,
+                self.eval_fitness_val,
+                self.eval_precision_val,
+                self.eval_gen_val,
+                self.eval_simp_val,
+            ):
+                lbl.setText("-")
+            if selected_label and selected_label in self._petri_net_results:
+                self.eval_meta_label.setText(
+                    f"Model '{selected_label}' siap dievaluasi. Klik 'Evaluasi Model Dipilih' "
+                    "atau 'Evaluasi Semua Model'."
+                )
+            else:
+                self.eval_meta_label.setText(
+                    "Jalankan Alpha Miner atau Inductive Miner pada menu '7. Process Discovery & Petri Net' "
+                    "terlebih dahulu, lalu evaluasi Soundness & 4 metrik kualitas pada event log aktif yang sama."
+                )
+
+        # Tabel perbandingan seluruh model yang sudah dievaluasi
+        self.table_eval_comparison.setRowCount(len(self._evaluation_results))
+        for idx, (label, ev) in enumerate(self._evaluation_results.items()):
+            scope_txt = "Subset" if ev.get("is_subset") else "Full Log"
+            cells = [
+                label,
+                str(ev["parameters"]),
+                f"{ev['num_cases']:,} / {ev['num_events']:,} ({scope_txt})",
+                f"{ev['discovery_seconds']:.4f}",
+                ev["pm4py_version"],
+                ev["soundness"]["display"],
+                ev["fitness"]["display"],
+                ev["precision"]["display"],
+                ev["generalization"]["display"],
+                ev["simplicity"]["display"],
+            ]
+            for c_idx, txt in enumerate(cells):
+                self.table_eval_comparison.setItem(idx, c_idx, QTableWidgetItem(txt))
+
+        # Panel diagnostik, detail struktur Petri net, alasan N/A, dan interpretasi
+        lines: list[str] = []
+        if active_ev is not None:
+            pn = active_ev.get("petri_net_summary") or {}
+            if pn:
+                lines.append(
+                    f"[Struktur Petri Net — {selected_label}] "
+                    f"Places: {pn.get('place_count', '-')}, "
+                    f"Transitions: {pn.get('transition_count', '-')} "
+                    f"(Visible: {pn.get('visible_transition_count', '-')}, "
+                    f"Silent/tau: {pn.get('silent_transition_count', '-')}), "
+                    f"Arcs: {pn.get('arc_count', '-')} | "
+                    f"IM: {pn.get('initial_marking_str', '-')}, "
+                    f"FM: {pn.get('final_marking_str', '-')}"
+                )
+
+            fit_details = active_ev["fitness"].get("details") or {}
+            if fit_details:
+                perc = fit_details.get("perc_fit_traces")
+                avg = fit_details.get("average_trace_fitness")
+                if perc is not None or avg is not None:
+                    lines.append(
+                        f"[Detail Fitness TBR — {selected_label}] "
+                        f"perc_fit_traces={perc:.2f}% | average_trace_fitness={avg:.4f}"
+                        if isinstance(perc, (int, float)) and isinstance(avg, (int, float))
+                        else f"[Detail Fitness TBR — {selected_label}] {fit_details}"
+                    )
+
+            diag_msgs = active_ev["soundness"].get("details", {}).get("diagnostic_messages") or []
+            if diag_msgs:
+                lines.append(f"[Diagnostik Soundness — {selected_label}]")
+                for msg in diag_msgs:
+                    lines.append(f"  - {msg}")
+
+        if self._evaluation_results:
+            if lines:
+                lines.append("")
+            lines.append("[Ringkasan & Interpretasi Hasil]")
+            lines.extend(build_interpretation_notes(self._evaluation_results))
+        else:
+            lines.append("Belum ada hasil evaluasi. Jalankan evaluasi pada model yang tersedia.")
+
+        self.eval_details_box.setPlainText("\n".join(lines))
+
+    def export_evaluation_results_csv(self) -> None:
+        """Mengekspor tabel perbandingan evaluasi soundness & kualitas ke berkas CSV."""
+        if not self._evaluation_results:
+            QMessageBox.warning(
+                self,
+                "Belum Ada Evaluasi",
+                "Jalankan evaluasi model terlebih dahulu sebelum mengekspor.",
+            )
+            return
+        prefix = "sepsis_evaluation"
+        if self._prepared_info is not None:
+            prefix = sanitize_file_prefix(self._prepared_info["file_name"]) + "_evaluation"
+        default_path = str((Path("exports") / f"{prefix}.csv").resolve())
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Simpan Hasil Evaluasi Model (CSV)",
+            default_path,
+            "CSV (*.csv)",
+        )
+        if not dest:
+            return
+        try:
+            saved_path = export_evaluation_csv(self._evaluation_results, dest)
+            self._append_log(f"Tabel evaluasi diekspor ke: {saved_path}")
+            QMessageBox.information(
+                self,
+                "Ekspor Evaluasi Berhasil",
+                f"Hasil evaluasi berhasil disimpan ke:\n{saved_path}",
+            )
+        except Exception as error:
+            self._append_log(f"ERROR ekspor evaluasi: {error}")
+            QMessageBox.critical(self, "Kesalahan Ekspor Evaluasi", str(error))
 
     # ------------------------------------------------------------------
     # State & Helpers
@@ -1501,6 +1908,15 @@ class MainWindow(QMainWindow):
             self.discovery_model_combo.count() > 0 and not busy
         )
         self.btn_clear_discovery.setEnabled(len(self._petri_net_results) > 0 and not busy)
+        self.btn_go_eval.setEnabled(len(self._petri_net_results) > 0 and not busy)
+
+        has_models = len(self._petri_net_results) > 0
+        has_evals = len(self._evaluation_results) > 0
+        self.eval_model_combo.setEnabled(self.eval_model_combo.count() > 0 and not busy)
+        self.btn_eval_selected.setEnabled(has_log and has_models and not busy)
+        self.btn_eval_all.setEnabled(has_log and has_models and not busy)
+        self.btn_clear_eval.setEnabled(has_evals and not busy)
+        self.btn_export_eval_csv.setEnabled(has_evals and not busy)
 
     def _on_nav_changed(self, row: int) -> None:
         if 0 <= row < self.stack.count():
