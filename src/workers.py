@@ -302,14 +302,27 @@ class AlphaMinerWorker(QThread):
     succeeded = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, event_log: Any, parent: Any = None) -> None:
+    def __init__(
+        self,
+        event_log: Any,
+        *,
+        is_subset: bool = False,
+        subset_note: str | None = None,
+        parent: Any = None,
+    ) -> None:
         super().__init__(parent)
         self.event_log = event_log
+        self.is_subset = is_subset
+        self.subset_note = subset_note
 
     def run(self) -> None:
         try:
             self.status_changed.emit("Menjalankan Alpha Miner (default)...")
-            result = run_alpha_miner(self.event_log)
+            result = run_alpha_miner(
+                self.event_log,
+                is_subset=self.is_subset,
+                subset_note=self.subset_note,
+            )
             self.status_changed.emit(
                 f"Alpha Miner selesai dalam {result['discovery_seconds']:.3f} detik."
             )

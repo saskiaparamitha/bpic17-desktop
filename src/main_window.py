@@ -8,10 +8,12 @@ Struktur Navigasi Sidebar Kiri (tanpa tab bernomor Exercise):
 4. Cases & Variants      (Daftar Variants + Case Explorer + Highlight Event Bukti Filter)
 5. Filter Log            (6 Mode Filter Case-Level Asli Disco + Rantai Filter + Snapshot Eksperimen)
 6. Ekspor Data           (Ekspor CSV Ringkasan & Case Evidence sesuai dataset/filter aktif)
+7. Process Discovery & Petri Net (F09 Alpha & Inductive Miner + F10 Visualisasi Petri Net)
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -61,10 +63,13 @@ from src.contracts import (
 )
 from src.disco_filters import FILTER_TYPE_LABELS, describe_filter_rule
 from src.exporter import build_summary_rows, sanitize_file_prefix
+from src.inductive_miner import InductiveMinerWorker
 from src.overview import format_timestamp
+from src.petri_net_visualizer import PetriNetVisualizerWidget
 from src.preprocessing import get_environment_info
 from src.process_map import ProcessMapWidget
 from src.workers import (
+    AlphaMinerWorker,
     DiscoFilterWorker,
     ExportWorker,
     LoadXesWorker,
@@ -387,6 +392,7 @@ class MainWindow(QMainWindow):
     PAGE_CASES = 3
     PAGE_FILTER = 4
     PAGE_EXPORT = 5
+    PAGE_PETRI_NET = 6
 
     def __init__(self) -> None:
         super().__init__()
@@ -403,6 +409,7 @@ class MainWindow(QMainWindow):
         self._overview_cases: list[dict[str, Any]] = []
         self._variants: list[dict[str, Any]] = []
         self._dfg_stats: dict[str, Any] | None = None
+        self._petri_net_results: dict[str, dict[str, Any]] = {}
 
         # State filter & snapshot ekspor
         self._pending_filter_rules: list[FilterRule] = []
@@ -501,6 +508,7 @@ class MainWindow(QMainWindow):
             "4. Cases & Variants",
             "5. Filter Log",
             "6. Ekspor Data",
+            "7. Process Discovery & Petri Net",
         ]
         for label in nav_items:
             self.sidebar.addItem(QListWidgetItem(label))
@@ -534,6 +542,7 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._build_cases_page())
         self.stack.addWidget(self._build_filter_page())
         self.stack.addWidget(self._build_export_page())
+        self.stack.addWidget(self._build_petri_net_page())
 
         stack_wrapper = QWidget()
         stack_layout = QVBoxLayout(stack_wrapper)
@@ -1196,6 +1205,255 @@ class MainWindow(QMainWindow):
         return page
 
     # ------------------------------------------------------------------
+    # Page 7: Process Discovery & Visualisasi Petri Net (F09 & F10)
+    # ------------------------------------------------------------------
+
+    def _build_petri_net_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setSpacing(10)
+
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("CardFrame")
+        ctrl_v = QVBoxLayout(ctrl_card)
+        ctrl_v.setContentsMargins(12, 10, 12, 10)
+        ctrl_v.setSpacing(8)
+
+        btn_row = QHBoxLayout()
+        self.btn_run_alpha = QPushButton("Jalankan Alpha Miner (Default)")
+        self.btn_run_alpha.setObjectName("PrimaryBtn")
+        self.btn_run_alpha.clicked.connect(self.run_alpha_discovery)
+        btn_row.addWidget(self.btn_run_alpha)
+
+        self.btn_run_inductive = QPushButton("Jalankan Inductive Miner (noise=0.0)")
+        self.btn_run_inductive.setObjectName("PrimaryBtn")
+        self.btn_run_inductive.clicked.connect(lambda: self.run_inductive_discovery(0.0))
+        btn_row.addWidget(self.btn_run_inductive)
+
+        btn_row.addSpacing(12)
+        btn_row.addWidget(QLabel("Model Ditampilkan:"))
+        self.discovery_model_combo = QComboBox()
+        self.discovery_model_combo.setMinimumWidth(180)
+        self.discovery_model_combo.currentTextChanged.connect(self._on_discovery_model_selected)
+        btn_row.addWidget(self.discovery_model_combo)
+
+        self.btn_clear_discovery = QPushButton("Reset Model")
+        self.btn_clear_discovery.clicked.connect(self.clear_discovery_results)
+        btn_row.addWidget(self.btn_clear_discovery)
+        btn_row.addStretch()
+        ctrl_v.addLayout(btn_row)
+
+        self.discovery_meta_label = QLabel(
+            "Belum ada model discovery. Muat XES terlebih dahulu lalu jalankan Alpha Miner "
+            "atau Inductive Miner pada event log aktif yang sama."
+        )
+        self.discovery_meta_label.setObjectName("SubtleMeta")
+        self.discovery_meta_label.setWordWrap(True)
+        self.discovery_meta_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ctrl_v.addWidget(self.discovery_meta_label)
+
+        self.discovery_error_banner = QLabel("")
+        self.discovery_error_banner.setObjectName("ErrorBanner")
+        self.discovery_error_banner.setWordWrap(True)
+        self.discovery_error_banner.setVisible(False)
+        ctrl_v.addWidget(self.discovery_error_banner)
+
+        layout.addWidget(ctrl_card)
+
+        self.petri_net_visualizer = PetriNetVisualizerWidget()
+        self.petri_net_visualizer.render_failed.connect(
+            lambda message: self._append_log(f"ERROR render Petri Net: {message}")
+        )
+        layout.addWidget(self.petri_net_visualizer, stretch=1)
+        return page
+
+    def _compute_discovery_subset_flags(self) -> tuple[bool, str | None]:
+        """Menentukan apakah event log yang dievaluasi merupakan subset/terfilter beserta labelnya."""
+        if self._prepared_info is None:
+            return False, None
+        notes: list[str] = []
+        if self._prepared_info.get("is_subset") and self._prepared_info.get("subset_note"):
+            notes.append(str(self._prepared_info["subset_note"]))
+        if self._applied_filter_rules:
+            ov = self._overview_data or {}
+            notes.append(
+                f"Filter log aktif ({len(self._applied_filter_rules)} aturan, "
+                f"{ov.get('total_cases', 0):,} case)"
+            )
+        if not notes:
+            return False, None
+        return True, " | ".join(notes)
+
+    def _format_discovery_meta_text(self, result: Mapping[str, Any]) -> str:
+        """Menyusun ringkasan metadata eksperimen untuk catatan F09/F10."""
+        algo = result.get("algorithm", "-")
+        params = result.get("parameters", {})
+        cases = result.get("num_cases", "-")
+        events = result.get("num_events", "-")
+        pm4py_ver = result.get("pm4py_version", "-")
+        sec = result.get("discovery_seconds")
+        sec_txt = f"{float(sec):.4f} detik (tanpa impor & render)" if isinstance(sec, (int, float)) else "-"
+        is_sub = bool(result.get("is_subset"))
+        sub_note = result.get("subset_note") or "Subset aktif"
+        scope_txt = f"Subset ({sub_note})" if is_sub else "Full Log"
+        return (
+            f"Algoritma: {algo} | Parameter: {params} | Data: {cases} cases, {events} events ({scope_txt}) | "
+            f"PM4Py: {pm4py_ver} | Waktu discovery: {sec_txt}"
+        )
+
+    def _sync_discovery_combo(self, preferred_label: str | None = None) -> None:
+        self.discovery_model_combo.blockSignals(True)
+        try:
+            self.discovery_model_combo.clear()
+            for label in self._petri_net_results:
+                self.discovery_model_combo.addItem(label)
+            if preferred_label and preferred_label in self._petri_net_results:
+                self.discovery_model_combo.setCurrentText(preferred_label)
+        finally:
+            self.discovery_model_combo.blockSignals(False)
+
+    def _on_discovery_model_selected(self, label: str) -> None:
+        if not label or label not in self._petri_net_results:
+            return
+        result = self._petri_net_results[label]
+        self.discovery_error_banner.setVisible(False)
+        self.discovery_meta_label.setText(self._format_discovery_meta_text(result))
+        self.petri_net_visualizer.set_discovery_result(result, label)
+
+    def run_alpha_discovery(self) -> None:
+        """Menjalankan Alpha Miner (default) di background thread pada event log aktif."""
+        if self._prepared_info is None or self._active_event_log is None:
+            QMessageBox.warning(
+                self, "Dataset Belum Dimuat", "Muat file XES terlebih dahulu sebelum menjalankan discovery."
+            )
+            return
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+
+        is_subset, subset_note = self._compute_discovery_subset_flags()
+        self.discovery_error_banner.setVisible(False)
+        self._append_log("Memulai Process Discovery: Alpha Miner (default)...")
+        self._set_busy(True, "Menjalankan Alpha Miner...")
+
+        worker = AlphaMinerWorker(
+            self._active_event_log,
+            is_subset=is_subset,
+            subset_note=subset_note,
+            parent=self,
+        )
+        worker.status_changed.connect(self._on_worker_status)
+        worker.succeeded.connect(self._on_discovery_succeeded)
+        worker.failed.connect(lambda err: self._on_discovery_failed("Alpha Miner", err))
+        worker.finished.connect(self._on_worker_finished)
+        self._active_worker = worker
+        worker.start()
+
+    def run_inductive_discovery(self, noise_threshold: float = 0.0) -> None:
+        """Menjalankan Inductive Miner (baseline noise_threshold=0.0) di background thread."""
+        if self._prepared_info is None or self._active_event_log is None:
+            QMessageBox.warning(
+                self, "Dataset Belum Dimuat", "Muat file XES terlebih dahulu sebelum menjalankan discovery."
+            )
+            return
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+
+        is_subset, subset_note = self._compute_discovery_subset_flags()
+        self.discovery_error_banner.setVisible(False)
+        self._append_log(
+            f"Memulai Process Discovery: Inductive Miner (noise_threshold={noise_threshold})..."
+        )
+        self._set_busy(True, "Menjalankan Inductive Miner...")
+
+        worker = InductiveMinerWorker(
+            self._active_event_log,
+            noise_threshold=noise_threshold,
+            is_subset=is_subset,
+            subset_note=subset_note,
+            parent=self,
+        )
+        worker.status_changed.connect(self._on_worker_status)
+        worker.succeeded.connect(self._on_discovery_succeeded)
+        worker.failed.connect(lambda err: self._on_discovery_failed("Inductive Miner", err))
+        worker.finished.connect(self._on_worker_finished)
+        self._active_worker = worker
+        worker.start()
+
+    def _on_discovery_succeeded(self, result: dict[str, Any]) -> None:
+        label = str(result.get("algorithm") or "Petri Net")
+        ok = self.set_petri_net_result(result, label)
+        if ok:
+            self._append_log(
+                f"{label} selesai ({result.get('num_cases', 0):,} case, "
+                f"{result.get('num_events', 0):,} event, "
+                f"{result.get('discovery_seconds', 0.0):.4f} detik)."
+            )
+
+    def _on_discovery_failed(self, algorithm_label: str, error_msg: str) -> None:
+        # Pastikan hasil sebelumnya tidak ditampilkan seolah-olah hasil baru saat gagal
+        self._petri_net_results.pop(algorithm_label, None)
+        self._sync_discovery_combo()
+        if self._petri_net_results:
+            fallback_label = self.discovery_model_combo.currentText()
+            self._on_discovery_model_selected(fallback_label)
+        else:
+            self.petri_net_visualizer.clear_model()
+            self.discovery_meta_label.setText(
+                f"Discovery {algorithm_label} gagal. Tidak ada model aktif untuk ditampilkan."
+            )
+
+        msg = f"Discovery {algorithm_label} gagal: {error_msg}"
+        self.discovery_error_banner.setText(msg)
+        self.discovery_error_banner.setVisible(True)
+        self._append_log(f"ERROR {msg}")
+        self._update_action_states()
+
+    def clear_discovery_results(self) -> None:
+        """Membersihkan seluruh hasil discovery dan tampilan Petri net saat ini."""
+        self._petri_net_results.clear()
+        self._sync_discovery_combo()
+        self.discovery_error_banner.setVisible(False)
+        self.discovery_error_banner.setText("")
+        self.discovery_meta_label.setText(
+            "Belum ada model discovery. Muat XES terlebih dahulu lalu jalankan Alpha Miner "
+            "atau Inductive Miner pada event log aktif yang sama."
+        )
+        self.petri_net_visualizer.clear_model()
+        self._update_action_states()
+
+    def get_discovery_results(self) -> dict[str, dict[str, Any]]:
+        """Titik serah-terima untuk Anggota 5: mengembalikan seluruh hasil discovery tersimpan."""
+        return dict(self._petri_net_results)
+
+    def get_active_discovery_result(self) -> dict[str, Any] | None:
+        """Titik serah-terima untuk Anggota 5: mengembalikan model discovery yang sedang aktif."""
+        return self.petri_net_visualizer.get_active_model()
+
+    def set_petri_net_result(
+        self,
+        result: dict[str, Any],
+        algorithm: str | None = None,
+    ) -> bool:
+        """Terima dan tampilkan satu hasil discovery ``net``, ``im``, ``fm``."""
+        label = algorithm or str(result.get("algorithm") or "Petri Net")
+        self._petri_net_results[label] = result
+        self._sync_discovery_combo(preferred_label=label)
+        self.discovery_error_banner.setVisible(False)
+        self.discovery_meta_label.setText(self._format_discovery_meta_text(result))
+        self.sidebar.setCurrentRow(self.PAGE_PETRI_NET)
+        ok = self.petri_net_visualizer.set_discovery_result(result, label)
+        self._update_action_states()
+        return ok
+
+    def set_petri_net_results(self, results: dict[str, dict[str, Any]]) -> None:
+        """Simpan beberapa hasil discovery; tampilkan model pertama yang valid."""
+        self._petri_net_results = dict(results)
+        self._sync_discovery_combo()
+        for algorithm, result in results.items():
+            if self.set_petri_net_result(result, algorithm):
+                return
+
+    # ------------------------------------------------------------------
     # State & Helpers
     # ------------------------------------------------------------------
 
@@ -1237,6 +1495,12 @@ class MainWindow(QMainWindow):
         self.btn_save_snapshot.setEnabled(has_log and not busy)
         self.btn_export_csv.setEnabled(has_log and not busy)
         self.btn_clear_snapshots.setEnabled(len(self._saved_snapshots) > 0 and not busy)
+        self.btn_run_alpha.setEnabled(has_log and not busy)
+        self.btn_run_inductive.setEnabled(has_log and not busy)
+        self.discovery_model_combo.setEnabled(
+            self.discovery_model_combo.count() > 0 and not busy
+        )
+        self.btn_clear_discovery.setEnabled(len(self._petri_net_results) > 0 and not busy)
 
     def _on_nav_changed(self, row: int) -> None:
         if 0 <= row < self.stack.count():
@@ -1328,6 +1592,7 @@ class MainWindow(QMainWindow):
         self._overview_cases = []
         self._variants = []
         self._dfg_stats = None
+        self._petri_net_results = {}
         self._pending_filter_rules.clear()
         self._applied_filter_rules.clear()
         self._active_filter_result = None
@@ -1347,6 +1612,7 @@ class MainWindow(QMainWindow):
         self.attr_table.setRowCount(0)
 
         self.process_map_widget.clear()
+        self.clear_discovery_results()
         self.case_explorer.clear()
         self._clear_statistics_ui()
         self._refresh_export_ui()
@@ -1432,6 +1698,7 @@ class MainWindow(QMainWindow):
         self.ds_cases_val.setText(f"{prepared['total_cases']:,}")
         self.ds_events_val.setText(f"{prepared['total_events']:,}")
         self.ds_activities_val.setText(f"{prepared['activity_count']:,}")
+        self.clear_discovery_results()
         self._populate_filter_dropdowns()
         self._sync_all_views_after_data_change()
 
@@ -1812,6 +2079,7 @@ class MainWindow(QMainWindow):
         self._overview_cases = payload["overview_cases"]
         self._variants = payload["variants"]
         self._dfg_stats = payload["dfg_stats"]
+        self.clear_discovery_results()
 
         self._sync_all_views_after_data_change()
         s = payload["filter_result"]["summary"]

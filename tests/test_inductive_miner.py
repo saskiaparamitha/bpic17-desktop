@@ -94,7 +94,10 @@ def test_inductive_returns_valid_petri_net_and_contract_metadata():
         "pm4py_version",
         "discovery_seconds",
     }
-    assert set(result.keys()) == expected_keys
+    # Kontrak dapat diperluas (mis. is_subset, subset_note) tanpa merusak kunci inti.
+    assert expected_keys <= set(result.keys())
+    assert result.get("is_subset", False) is False
+    assert result.get("subset_note") is None
     assert result["algorithm"] == ALGORITHM_NAME == "Inductive Miner"
     assert result["parameters"] == {"noise_threshold": DEFAULT_NOISE_THRESHOLD}
     assert result["parameters"]["noise_threshold"] == 0.0
@@ -232,6 +235,7 @@ def test_inductive_miner_worker_emits_succeeded_and_failed():
     res = captured["ok"]
     assert res["algorithm"] == "Inductive Miner"
     assert res["parameters"] == {"noise_threshold": 0.0}
+    assert res["is_subset"] is False
 
     # Uji sinyal failed ketika log kosong
     fail_captured: dict[str, str] = {}
@@ -247,3 +251,10 @@ def test_inductive_miner_worker_emits_succeeded_and_failed():
         time.sleep(0.01)
 
     assert "kosong" in fail_captured["err"]
+
+
+def test_inductive_supports_subset_metadata():
+    log = _make_log([["A", "B"], ["A", "B"]])
+    res = run_inductive_miner(log, is_subset=True, subset_note="subset Sepsis 200")
+    assert res["is_subset"] is True
+    assert res["subset_note"] == "subset Sepsis 200"

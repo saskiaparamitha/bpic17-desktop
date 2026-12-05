@@ -55,10 +55,9 @@ yang muncul, dan pola urutan apa yang menandakan keberhasilan atau kegagalan.
 | pytest | 9.2.0 | Unit & integration test |
 | PySide6 | 6.12.0 | Framework GUI yang direncanakan |
 
-> **Status GUI:** PySide6 terdaftar sebagai dependency dan framework GUI yang
-> akan dipakai, tetapi **modul GUI belum diimplementasikan di repository ini**.
-> Seluruh analisis saat ini dijalankan melalui Python API atau CLI per modul.
-> Integrasi GUI adalah tanggung jawab Anggota 5.
+> **Status GUI:** GUI PySide6 sudah tersedia dan mencakup halaman F10 Visualisasi
+> Petri Net. Modul visualisasi menerima hasil discovery dari modul lain; ia tidak
+> menjalankan Alpha Miner atau Inductive Miner sendiri.
 
 ---
 
@@ -105,6 +104,8 @@ bpic17-desktop/
 | `src/analysis_115_118.py` | Analisis 11.15 dan 11.18 (complete occurrence, resource berulang). |
 | `src/analysis_1122.py` | Analisis 11.22 (eventually follows). |
 | `src/exporter.py` | Ekspor seluruh `AnalysisResult` ke dua berkas CSV. |
+| `src/petri_net_visualizer.py` | Render PM4Py, marking, zoom, fit-to-view, dan ekspor PNG/SVG. |
+| `src/main_window.py` | GUI PySide6 dan integrasi halaman F10. |
 
 ---
 
@@ -127,6 +128,10 @@ source .venv/bin/activate
 # 4. Install dependency
 pip install -r requirements.txt
 ```
+
+Visualisasi PM4Py membutuhkan executable Graphviz `dot` selain package Python
+`graphviz` yang tercantum di `requirements.txt`. Install sesuai OS, misalnya
+`brew install graphviz` pada macOS atau `sudo apt install graphviz` pada Debian/Ubuntu.
 
 Catatan: PM4Py bergantung pada `cvxopt`. Pada sebagian kombinasi Python/OS,
 `cvxopt` perlu di-build dan membutuhkan GLPK. Jika muncul
@@ -157,7 +162,25 @@ Dataset tidak disertakan di repository ini.
 
 ## F. Running Application
 
-Saat ini aplikasi dijalankan per modul (GUI belum tersedia).
+Jalankan GUI dengan:
+
+```bash
+python main.py
+```
+
+Halaman **8. Visualisasi Petri Net** menerima hasil discovery melalui:
+
+```python
+window.set_petri_net_result(
+    {"net": net, "im": im, "fm": fm},
+    algorithm="Alpha Miner",
+)
+```
+
+Kontrak ini adalah titik integrasi F10 dengan Anggota 2/3. `net`, `im`, dan
+`fm` harus merupakan objek PM4Py yang sudah dihasilkan oleh modul discovery.
+Model kosong atau kegagalan Graphviz ditampilkan sebagai pesan pada GUI dan
+tidak membuat aplikasi crash.
 
 ```bash
 # Exercise 11.7 A-E
@@ -194,8 +217,6 @@ paths = export_results(combined, output_dir="exports")
 print(paths["summary"], paths["case_evidence"])
 ```
 
-> GUI desktop (PySide6) belum diimplementasikan; integrasinya menunggu
-> Anggota 5.
 
 ---
 
@@ -366,3 +387,62 @@ Skenario dan hasil pengujian: `docs/pengujian.md`.
    pengembangan Anggota 4 karena dataset tidak tersedia.
 7. **Ekspor CSV bersifat datar.** Evidence kompleks disimpan sebagai JSON
    dalam satu sel, sehingga analisis lanjutan memerlukan parsing JSON.
+
+---
+
+## K. F10 Visualisasi Petri Net & Filter Event Log General-Purpose
+
+Aplikasi ini bersifat **general-purpose** dan tidak terbatas pada exercise BPIC17. Pengguna dapat memuat berkas XES apa pun, mengeksplorasi case, memfilter event log, dan memvisualisasikan model Petri Net dari hasil discovery.
+
+### 1. Dependensi & Kebutuhan Sistem
+
+- **Dependensi Python**: tercantum di `requirements.txt` (`PySide6`, `pm4py`, `pandas`, `graphviz`, dll.).
+- **Executable Graphviz (`dot`)**: wajib terpasang pada `PATH` sistem untuk merender diagram Petri Net ke SVG/PNG.
+  - macOS: `brew install graphviz`
+  - Ubuntu/Debian: `sudo apt-get install graphviz`
+  - Windows: unduh installer Graphviz dan tambahkan folder `bin` ke `PATH`.
+
+### 2. Menjalankan GUI
+
+```bash
+.venv/bin/python main.py
+```
+
+### 3. Integrasi Hasil Alpha Miner & Inductive Miner
+
+Halaman **8. Visualisasi Petri Net** tidak menjalankan ulang discovery; ia menerima objek `net`, `im`, dan `fm` melalui API publik `MainWindow`:
+
+```python
+# Contoh hasil Alpha Miner
+alpha_net, alpha_im, alpha_fm = pm4py.discover_petri_net_alpha(event_log)
+window.set_petri_net_result(
+    {
+        "algorithm": "Alpha Miner",
+        "net": alpha_net,
+        "im": alpha_im,
+        "fm": alpha_fm,
+    },
+    algorithm="Alpha Miner",
+)
+
+# Contoh hasil Inductive Miner
+ind_net, ind_im, ind_fm = pm4py.discover_petri_net_inductive(event_log)
+window.set_petri_net_result(
+    {
+        "algorithm": "Inductive Miner",
+        "net": ind_net,
+        "im": ind_im,
+        "fm": ind_fm,
+    },
+    algorithm="Inductive Miner",
+)
+```
+
+### 4. Contoh Penggunaan Menu Filter Event Log
+
+Buka halaman **9. Filter Event Log** setelah memuat dataset XES:
+1. **Filter Aktivitas**: masukkan satu atau beberapa nama aktivitas dipisahkan koma (mis. `A_Create Application, O_Accepted`).
+2. **Filter Case ID**: masukkan satu atau beberapa Case ID dipisahkan koma.
+3. **Filter Atribut Event**: pilih kolom atribut dari dropdown dan masukkan nilai pencarian (case-insensitive).
+4. **Filter Rentang Waktu**: atur waktu mulai dan selesai.
+5. Klik **Terapkan Filter** untuk melihat jumlah case/event sebelum & sesudah filter, atau **Reset Filter** untuk kembali ke event log asli (log asli tidak pernah dimodifikasi).

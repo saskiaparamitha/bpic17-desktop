@@ -114,7 +114,7 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
 
     # 0. Pastikan Sidebar tidak memakai menu bernomor soal "Exercise"
     nav_texts = [win.sidebar.item(i).text() for i in range(win.sidebar.count())]
-    assert len(nav_texts) == 6
+    assert len(nav_texts) == 7  # 6 menu Tahap 1 + Visualisasi Petri Net (F10)
     assert all("Exercise" not in txt for txt in nav_texts)
 
     # 1. Uji impor file rusak -> pesan error jelas, tidak crash
@@ -184,10 +184,41 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
     )
     assert "2 / 2" in win.st_cases_val.text()
 
+    # 6.5. Jalankan Process Discovery (Alpha & Inductive Miner) dari GUI pada log yang sama
+    win.run_alpha_discovery()
+    _wait_until(
+        qapp,
+        lambda: win._active_worker is None and "Alpha Miner" in win.get_discovery_results(),
+    )
+    win.run_inductive_discovery(0.0)
+    _wait_until(
+        qapp,
+        lambda: win._active_worker is None and "Inductive Miner" in win.get_discovery_results(),
+    )
+    results_map = win.get_discovery_results()
+    assert set(results_map.keys()) == {"Alpha Miner", "Inductive Miner"}
+    assert results_map["Alpha Miner"]["num_cases"] == results_map["Inductive Miner"]["num_cases"] == 2
+    assert results_map["Alpha Miner"]["num_events"] == results_map["Inductive Miner"]["num_events"] == 9
+    assert win.discovery_model_combo.count() == 2
+    active_model = win.get_active_discovery_result()
+    assert active_model is not None
+    assert active_model["algorithm"] == "Inductive Miner"
+    # Berpindah kembali ke Alpha Miner lewat pemilih model tanpa discovery ulang
+    win.discovery_model_combo.setCurrentText("Alpha Miner")
+    assert win.get_active_discovery_result()["algorithm"] == "Alpha Miner"
+
+    # Kegagalan discovery menghapus model algoritma tsb dan menampilkan banner error
+    win._on_discovery_failed("Alpha Miner", "simulasi gagal")
+    assert "Alpha Miner" not in win.get_discovery_results()
+    assert win.discovery_error_banner.isVisible()
+    assert "simulasi gagal" in win.discovery_error_banner.text()
+
     # 7. Muat dataset kedua bergaya Sepsis (org:group) -> hasil lama dibersihkan & org:group terbaca
     win.load_xes_file(xes_sepsis)
     _wait_until(qapp, lambda: win._active_worker is None and win._prepared_info is not None)
     assert len(win._saved_snapshots) == 0
+    assert len(win.get_discovery_results()) == 0
+    assert win.get_active_discovery_result() is None
     assert win.ds_cases_val.text() == "1"
     assert win.ds_activities_val.text() == "2"
     assert "org:group" in win.ds_opt_val.text()

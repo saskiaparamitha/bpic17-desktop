@@ -106,6 +106,9 @@ def summarize_petri_net(net: Any, im: Any, fm: Any) -> dict[str, Any]:
 def run_inductive_miner(
     event_log: Any,
     noise_threshold: float = DEFAULT_NOISE_THRESHOLD,
+    *,
+    is_subset: bool = False,
+    subset_note: str | None = None,
 ) -> DiscoveryResult:
     """
     Menjalankan Inductive Miner PM4Py pada event log aktif dengan parameter default
@@ -174,6 +177,8 @@ def run_inductive_miner(
         num_events=num_events,
         pm4py_version=getattr(pm4py, "__version__", "unknown"),
         discovery_seconds=elapsed,
+        is_subset=is_subset,
+        subset_note=subset_note,
     )
 
 
@@ -196,11 +201,16 @@ class InductiveMinerWorker(QThread):
         self,
         event_log: Any,
         noise_threshold: float = DEFAULT_NOISE_THRESHOLD,
+        *,
+        is_subset: bool = False,
+        subset_note: str | None = None,
         parent: Any = None,
     ) -> None:
         super().__init__(parent)
         self.event_log = event_log
         self.noise_threshold = noise_threshold
+        self.is_subset = is_subset
+        self.subset_note = subset_note
 
     def run(self) -> None:
         try:
@@ -210,6 +220,8 @@ class InductiveMinerWorker(QThread):
             result = run_inductive_miner(
                 self.event_log,
                 noise_threshold=self.noise_threshold,
+                is_subset=self.is_subset,
+                subset_note=self.subset_note,
             )
             self.status_changed.emit(
                 f"Inductive Miner selesai dalam {result['discovery_seconds']:.3f} detik."
