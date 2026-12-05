@@ -157,3 +157,70 @@ def create_discovery_result(
         "is_subset": is_subset,
         "subset_note": subset_note,
     }
+
+
+class MetricOutcome(TypedDict, total=False):
+    """Hasil satu dimensi evaluasi (soundness atau metrik kualitas) dengan dukungan N/A."""
+
+    status: str
+    value: float | bool | None
+    display: str
+    error_reason: str | None
+    details: dict[str, Any]
+
+
+class ModelEvaluationResult(TypedDict, total=False):
+    """Format standar hasil evaluasi Soundness (F11) & Kualitas Model (F12)."""
+
+    algorithm: str
+    parameters: dict[str, Any]
+    num_cases: int
+    num_events: int
+    pm4py_version: str
+    discovery_seconds: float
+    evaluation_seconds: float
+    is_subset: bool
+    subset_note: str | None
+    soundness: MetricOutcome
+    fitness: MetricOutcome
+    precision: MetricOutcome
+    generalization: MetricOutcome
+    simplicity: MetricOutcome
+    petri_net_summary: dict[str, Any]
+
+
+def create_model_evaluation_result(
+    *,
+    algorithm: str,
+    parameters: dict[str, Any],
+    num_cases: int,
+    num_events: int,
+    pm4py_version: str,
+    discovery_seconds: float,
+    evaluation_seconds: float,
+    is_subset: bool,
+    subset_note: str | None,
+    soundness: MetricOutcome,
+    fitness: MetricOutcome,
+    precision: MetricOutcome,
+    generalization: MetricOutcome,
+    simplicity: MetricOutcome,
+    petri_net_summary: dict[str, Any],
+) -> ModelEvaluationResult:
+    return {
+        "algorithm": algorithm,
+        "parameters": dict(parameters),
+        "num_cases": num_cases,
+        "num_events": num_events,
+        "pm4py_version": pm4py_version,
+        "discovery_seconds": discovery_seconds,
+        "evaluation_seconds": evaluation_seconds,
+        "is_subset": is_subset,
+        "subset_note": subset_note,
+        "soundness": soundness,
+        "fitness": fitness,
+        "precision": precision,
+        "generalization": generalization,
+        "simplicity": simplicity,
+        "petri_net_summary": petri_net_summary,
+    }
