@@ -16,7 +16,12 @@ class DiscoveryError(Exception):
     """Kegagalan proses discovery dengan pesan yang jelas untuk GUI."""
 
 
-def run_alpha_miner(event_log: Any) -> DiscoveryResult:
+def run_alpha_miner(
+    event_log: Any,
+    *,
+    is_subset: bool = False,
+    subset_note: str | None = None,
+) -> DiscoveryResult:
     """
     Menjalankan Alpha Miner default pada event log aktif.
     Waktu yang dicatat hanya pemanggilan discovery (tanpa impor dan render).
@@ -24,13 +29,32 @@ def run_alpha_miner(event_log: Any) -> DiscoveryResult:
     if event_log is None:
         raise DiscoveryError("Event log belum dimuat.")
 
-    num_cases = len(event_log)
+    try:
+        num_cases = len(event_log)
+    except TypeError as error:
+        raise DiscoveryError(
+            f"Format event log tidak valid untuk Alpha Miner: {error}"
+        ) from error
+
     if num_cases == 0:
         raise DiscoveryError("Event log kosong: tidak ada case untuk di-discovery.")
 
-    num_events = sum(len(trace) for trace in event_log)
+    num_events = 0
+    missing_activity = 0
+    for trace in event_log:
+        for ev in trace:
+            num_events += 1
+            act = ev.get("concept:name") if hasattr(ev, "get") else None
+            if act is None or (isinstance(act, str) and not act.strip()):
+                missing_activity += 1
+
     if num_events == 0:
         raise DiscoveryError("Event log tidak memiliki event.")
+
+    if missing_activity > 0:
+        raise DiscoveryError(
+            f"Terdapat {missing_activity} event tanpa atribut aktivitas 'concept:name'."
+        )
 
     start = time.perf_counter()
     try:
@@ -38,6 +62,9 @@ def run_alpha_miner(event_log: Any) -> DiscoveryResult:
     except Exception as error:
         raise DiscoveryError(f"Alpha Miner gagal dijalankan: {error}") from error
     elapsed = time.perf_counter() - start
+
+    if net is None:
+        raise DiscoveryError("Alpha Miner menghasilkan model Petri net kosong (None).")
 
     return create_discovery_result(
         algorithm=ALGORITHM_NAME,
@@ -49,4 +76,6 @@ def run_alpha_miner(event_log: Any) -> DiscoveryResult:
         num_events=num_events,
         pm4py_version=getattr(pm4py, "__version__", "unknown"),
         discovery_seconds=elapsed,
+        is_subset=is_subset,
+        subset_note=subset_note,
     )

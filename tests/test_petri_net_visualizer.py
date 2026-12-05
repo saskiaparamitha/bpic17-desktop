@@ -15,15 +15,15 @@ from PySide6.QtWidgets import QApplication
 from src.event_log_filter import EventLogFilterWidget, filter_event_log
 from src.main_window import MainWindow
 from src.petri_net_visualizer import PetriNetVisualizerWidget
+from src.preprocessing import ensure_graphviz_in_path
 
 
 @pytest.fixture(scope="module")
 def qapp():
-    app = QApplication.instance() or QApplication([])
-    yield app
-    app.processEvents()
-    gc.collect()
-    app.processEvents()
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
 
 
 def _model():
@@ -46,12 +46,22 @@ def _model():
 _VALID_SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50"/></svg>'
 
 
-def test_visualizer_renders_valid_model_mocked(qapp):
+@pytest.fixture
+def viz_widget(qapp):
+    widget = PetriNetVisualizerWidget()
+    yield widget
+    widget.clear_model()
+    widget.close()
+    widget.deleteLater()
+    qapp.processEvents()
+
+
+def test_visualizer_renders_valid_model_mocked(viz_widget):
     net, im, fm = _model()
     mock_gviz = MagicMock()
     mock_gviz.pipe.return_value = _VALID_SVG
 
-    widget = PetriNetVisualizerWidget()
+    widget = viz_widget
     with patch("src.petri_net_visualizer.visualizer.apply", return_value=mock_gviz):
         ok = widget.set_discovery_result(
             {"algorithm": "Alpha Miner", "net": net, "im": im, "fm": fm},
@@ -69,28 +79,53 @@ def test_visualizer_renders_valid_model_mocked(qapp):
     assert "Arcs:" in widget.status_label.text()
     assert "Initial marking:" in widget.status_label.text()
     assert "Final marking:" in widget.status_label.text()
+    assert "Initial marking:" in widget.marking_label.text()
+    assert "Final marking:" in widget.marking_label.text()
+    assert "[" in widget.marking_label.text()
+    active = widget.get_active_model()
+    assert active is not None
+    assert active["algorithm"] == "Alpha Miner"
+    assert active["net"] is net
 
 
-def test_visualizer_rejects_empty_model(qapp):
+def test_visualizer_reads_algorithm_from_result_and_enables_pan(viz_widget):
+    net, im, fm = _model()
+    mock_gviz = MagicMock()
+    mock_gviz.pipe.return_value = _VALID_SVG
+
+    widget = viz_widget
+    from PySide6.QtWidgets import QGraphicsView
+
+    assert widget.view.dragMode() == QGraphicsView.DragMode.ScrollHandDrag
+    with patch("src.petri_net_visualizer.visualizer.apply", return_value=mock_gviz):
+        ok = widget.set_discovery_result({"algorithm": "Inductive Miner", "net": net, "im": im, "fm": fm})
+    assert ok is True
+    assert "Inductive Miner" in widget.algorithm_label.text()
+    assert widget.get_active_model()["algorithm"] == "Inductive Miner"
+    widget.clear_model()
+    assert widget.get_active_model() is None
+
+
+def test_visualizer_rejects_empty_model(viz_widget):
     empty_net = pm4py.objects.petri_net.obj.PetriNet("empty")
     marking = pm4py.objects.petri_net.obj.Marking()
-    widget = PetriNetVisualizerWidget()
+    widget = viz_widget
     assert widget.set_model(empty_net, marking, marking) is False
     assert "Model Petri Net kosong" in widget.status_label.text()
 
 
-def test_visualizer_rejects_incomplete_discovery_result(qapp):
+def test_visualizer_rejects_incomplete_discovery_result(viz_widget):
     net, im, _ = _model()
-    widget = PetriNetVisualizerWidget()
+    widget = viz_widget
     assert widget.set_discovery_result({}) is False
     assert "net, im, dan fm" in widget.status_label.text()
     assert widget.set_discovery_result({"net": net, "im": im}) is False
     assert "net, im, dan fm" in widget.status_label.text()
 
 
-def test_visualizer_handles_render_error(qapp):
+def test_visualizer_handles_render_error(viz_widget):
     net, im, fm = _model()
-    widget = PetriNetVisualizerWidget()
+    widget = viz_widget
     with patch("src.petri_net_visualizer.visualizer.apply", side_effect=RuntimeError("dot failed")):
         ok = widget.set_model(net, im, fm, "Alpha Miner")
     assert ok is False
@@ -98,11 +133,11 @@ def test_visualizer_handles_render_error(qapp):
     assert not widget.btn_export_png.isEnabled()
 
 
-def test_visualizer_handles_export_error(qapp, tmp_path):
+def test_visualizer_handles_export_error(viz_widget, tmp_path):
     net, im, fm = _model()
     mock_gviz = MagicMock()
     mock_gviz.pipe.return_value = _VALID_SVG
-    widget = PetriNetVisualizerWidget()
+    widget = viz_widget
     with patch("src.petri_net_visualizer.visualizer.apply", return_value=mock_gviz):
         assert widget.set_model(net, im, fm, "Alpha Miner") is True
 
@@ -111,17 +146,26 @@ def test_visualizer_handles_export_error(qapp, tmp_path):
     assert "Gagal mengekspor diagram" in widget.status_label.text()
 
 
-@pytest.mark.skipif(shutil.which("dot") is None, reason="Graphviz executable 'dot' belum tersedia")
+@pytest.mark.skipif(
+    ensure_graphviz_in_path() is None and shutil.which("dot") is None,
+    reason="Graphviz executable 'dot' belum tersedia",
+)
 def test_visualizer_renders_and_exports_png_svg_with_graphviz(qapp, tmp_path):
     net, im, fm = _model()
     widget = PetriNetVisualizerWidget()
-    assert widget.set_model(net, im, fm, "Inductive Miner") is True
-    png_path = tmp_path / "petri.png"
-    svg_path = tmp_path / "petri.svg"
-    assert widget.export_to_path(png_path) is True
-    assert widget.export_to_path(svg_path) is True
-    assert png_path.exists() and png_path.stat().st_size > 0
-    assert svg_path.exists() and svg_path.stat().st_size > 0
+    try:
+        assert widget.set_model(net, im, fm, "Inductive Miner") is True
+        png_path = tmp_path / "petri.png"
+        svg_path = tmp_path / "petri.svg"
+        assert widget.export_to_path(png_path) is True
+        assert widget.export_to_path(svg_path) is True
+        assert png_path.exists() and png_path.stat().st_size > 0
+        assert svg_path.exists() and svg_path.stat().st_size > 0
+    finally:
+        widget.clear_model()
+        widget.close()
+        widget.deleteLater()
+        qapp.processEvents()
 
 
 def test_main_window_set_petri_net_result(qapp):
@@ -135,6 +179,7 @@ def test_main_window_set_petri_net_result(qapp):
         assert ok is True
         assert "Alpha Miner" in window.petri_net_visualizer.algorithm_label.text()
     finally:
+        window.clear_discovery_results()
         window.close()
         window.deleteLater()
         qapp.processEvents()

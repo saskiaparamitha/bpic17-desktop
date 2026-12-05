@@ -1,5 +1,6 @@
 
 from datetime import datetime
+import gzip
 from xml.sax.saxutils import escape
 
 import pytest
@@ -287,3 +288,81 @@ def test_timestamp_parsing(tmp_path):
 
     assert timestamp is not None
     assert isinstance(timestamp, datetime)
+
+
+# ==========================================
+# TEST 9: FILE .XES.GZ & XES TERKOMPRESI GZIP
+# ==========================================
+
+def test_gzip_xes_and_xes_gz(tmp_path):
+
+    raw_path = tmp_path / "plain.xes"
+    write_test_xes(raw_path, [sample_trace()])
+
+    gz_path = tmp_path / "compressed.xes.gz"
+    with raw_path.open("rb") as src, gzip.open(gz_path, "wb") as dst:
+        dst.write(src.read())
+
+    res_gz = load_xes(gz_path)
+    assert res_gz["total_cases"] == 1
+    assert res_gz["total_events"] == 2
+    assert res_gz["was_compressed"] is True
+    assert res_gz["activity_count"] == 2
+
+
+# ==========================================
+# TEST 10: DETEKSI ORG:GROUP (FORMAT SEPSIS)
+# ==========================================
+
+def test_sepsis_style_org_group_and_activities(tmp_path):
+
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<log xes.version="1.0" xmlns="http://www.xes-standard.org/">
+  <trace>
+    <string key="concept:name" value="SEPSIS_01"/>
+    <event>
+      <string key="concept:name" value="ER Registration"/>
+      <date key="time:timestamp" value="2015-01-01T08:00:00+00:00"/>
+      <string key="lifecycle:transition" value="complete"/>
+      <string key="org:group" value="A"/>
+    </event>
+    <event>
+      <string key="concept:name" value="CRP"/>
+      <date key="time:timestamp" value="2015-01-01T09:00:00+00:00"/>
+      <string key="lifecycle:transition" value="complete"/>
+      <string key="org:group" value="B"/>
+    </event>
+  </trace>
+</log>
+"""
+    file_path = tmp_path / "sepsis_min.xes"
+    file_path.write_text(xml, encoding="utf-8")
+
+    result = load_xes(file_path)
+    assert result["activity_count"] == 2
+    assert result["unique_activities"] == ["CRP", "ER Registration"]
+    assert "org:group" in result["optional_attributes_detected"]
+    assert result["primary_resource_attribute"] == "org:group"
+    assert result["attribute_mapping"]["resource"] == "org:group"
+
+
+# ==========================================
+# TEST 11: CASE ID HANYA SPASI KOSONG
+# ==========================================
+
+def test_whitespace_case_id_rejected(tmp_path):
+
+    file_path = tmp_path / "blank_case.xes"
+    trace = {
+        "case_id": "   ",
+        "events": [
+            {
+                "activity": "A_Create Application",
+                "timestamp": "2020-01-01T08:00:00.000+00:00",
+            }
+        ],
+    }
+    write_test_xes(file_path, [trace])
+    with pytest.raises(ValueError, match="Case ID"):
+        load_xes(file_path)
+
