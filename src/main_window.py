@@ -78,6 +78,7 @@ from src.workers import (
     AlphaMinerWorker,
     DiscoFilterWorker,
     ExportWorker,
+    HeuristicMinerWorker,
     LoadXesWorker,
     ModelEvaluationWorker,
     PrepareLogWorker,
@@ -1258,9 +1259,43 @@ class MainWindow(QMainWindow):
         btn_row.addStretch()
         ctrl_v.addLayout(btn_row)
 
+        heur_row = QHBoxLayout()
+        self.btn_run_heuristic = QPushButton("Jalankan Heuristic Miner")
+        self.btn_run_heuristic.setObjectName("PrimaryBtn")
+        self.btn_run_heuristic.clicked.connect(lambda: self.run_heuristic_discovery())
+        heur_row.addWidget(self.btn_run_heuristic)
+
+        heur_row.addSpacing(8)
+        heur_row.addWidget(QLabel("Dependency:"))
+        self.spin_heur_dep = QDoubleSpinBox()
+        self.spin_heur_dep.setRange(0.0, 1.0)
+        self.spin_heur_dep.setSingleStep(0.05)
+        self.spin_heur_dep.setDecimals(2)
+        self.spin_heur_dep.setValue(0.50)
+        heur_row.addWidget(self.spin_heur_dep)
+
+        heur_row.addWidget(QLabel("AND:"))
+        self.spin_heur_and = QDoubleSpinBox()
+        self.spin_heur_and.setRange(0.0, 1.0)
+        self.spin_heur_and.setSingleStep(0.05)
+        self.spin_heur_and.setDecimals(2)
+        self.spin_heur_and.setValue(0.65)
+        heur_row.addWidget(self.spin_heur_and)
+
+        heur_row.addWidget(QLabel("Loop-2:"))
+        self.spin_heur_loop2 = QDoubleSpinBox()
+        self.spin_heur_loop2.setRange(0.0, 1.0)
+        self.spin_heur_loop2.setSingleStep(0.05)
+        self.spin_heur_loop2.setDecimals(2)
+        self.spin_heur_loop2.setValue(0.50)
+        heur_row.addWidget(self.spin_heur_loop2)
+
+        heur_row.addStretch()
+        ctrl_v.addLayout(heur_row)
+
         self.discovery_meta_label = QLabel(
-            "Belum ada model discovery. Muat XES terlebih dahulu lalu jalankan Alpha Miner "
-            "atau Inductive Miner pada event log aktif yang sama."
+            "Belum ada model discovery. Muat XES terlebih dahulu lalu jalankan Alpha Miner, "
+            "Inductive Miner, atau Heuristic Miner pada event log aktif yang sama."
         )
         self.discovery_meta_label.setObjectName("SubtleMeta")
         self.discovery_meta_label.setWordWrap(True)
@@ -1359,6 +1394,48 @@ class MainWindow(QMainWindow):
         worker.status_changed.connect(self._on_worker_status)
         worker.succeeded.connect(self._on_discovery_succeeded)
         worker.failed.connect(lambda err: self._on_discovery_failed("Alpha Miner", err))
+        worker.finished.connect(self._on_worker_finished)
+        self._active_worker = worker
+        worker.start()
+
+    def run_heuristic_discovery(
+        self,
+        dependency_threshold: float | None = None,
+        and_threshold: float | None = None,
+        loop_two_threshold: float | None = None,
+    ) -> None:
+        """Menjalankan Heuristic Miner di background thread pada event log aktif."""
+        if self._prepared_info is None or self._active_event_log is None:
+            QMessageBox.warning(
+                self, "Dataset Belum Dimuat", "Muat file XES terlebih dahulu sebelum menjalankan discovery."
+            )
+            return
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+
+        dep = self.spin_heur_dep.value() if dependency_threshold is None else dependency_threshold
+        and_t = self.spin_heur_and.value() if and_threshold is None else and_threshold
+        loop2 = self.spin_heur_loop2.value() if loop_two_threshold is None else loop_two_threshold
+
+        is_subset, subset_note = self._compute_discovery_subset_flags()
+        self.discovery_error_banner.setVisible(False)
+        self._append_log(
+            f"Memulai Process Discovery: Heuristic Miner (dep={dep:.2f}, and={and_t:.2f}, loop2={loop2:.2f})..."
+        )
+        self._set_busy(True, "Menjalankan Heuristic Miner...")
+
+        worker = HeuristicMinerWorker(
+            self._active_event_log,
+            dependency_threshold=dep,
+            and_threshold=and_t,
+            loop_two_threshold=loop2,
+            is_subset=is_subset,
+            subset_note=subset_note,
+            parent=self,
+        )
+        worker.status_changed.connect(self._on_worker_status)
+        worker.succeeded.connect(self._on_discovery_succeeded)
+        worker.failed.connect(lambda err: self._on_discovery_failed("Heuristic Miner", err))
         worker.finished.connect(self._on_worker_finished)
         self._active_worker = worker
         worker.start()
@@ -1904,6 +1981,10 @@ class MainWindow(QMainWindow):
         self.btn_clear_snapshots.setEnabled(len(self._saved_snapshots) > 0 and not busy)
         self.btn_run_alpha.setEnabled(has_log and not busy)
         self.btn_run_inductive.setEnabled(has_log and not busy)
+        self.btn_run_heuristic.setEnabled(has_log and not busy)
+        self.spin_heur_dep.setEnabled(has_log and not busy)
+        self.spin_heur_and.setEnabled(has_log and not busy)
+        self.spin_heur_loop2.setEnabled(has_log and not busy)
         self.discovery_model_combo.setEnabled(
             self.discovery_model_combo.count() > 0 and not busy
         )

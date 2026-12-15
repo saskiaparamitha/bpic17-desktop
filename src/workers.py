@@ -22,6 +22,7 @@ from src.contracts import AnalysisResult, DiscoveryResult, FilterRule
 from src.data_loader import get_trace_case_id, load_xes
 from src.disco_filters import apply_filter_chain
 from src.exporter import ExportError, export_results
+from src.heuristic_miner import run_heuristic_miner
 from src.model_evaluation import evaluate_all_models
 from src.overview import (
     calculate_case_duration,
@@ -326,6 +327,54 @@ class AlphaMinerWorker(QThread):
             )
             self.status_changed.emit(
                 f"Alpha Miner selesai dalam {result['discovery_seconds']:.3f} detik."
+            )
+            self.succeeded.emit(result)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class HeuristicMinerWorker(QThread):
+    """Worker thread untuk menjalankan Heuristic Miner tanpa membekukan GUI."""
+
+    status_changed = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        event_log: Any,
+        *,
+        dependency_threshold: float = 0.5,
+        and_threshold: float = 0.65,
+        loop_two_threshold: float = 0.5,
+        is_subset: bool = False,
+        subset_note: str | None = None,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.event_log = event_log
+        self.dependency_threshold = dependency_threshold
+        self.and_threshold = and_threshold
+        self.loop_two_threshold = loop_two_threshold
+        self.is_subset = is_subset
+        self.subset_note = subset_note
+
+    def run(self) -> None:
+        try:
+            self.status_changed.emit(
+                f"Menjalankan Heuristic Miner (dep={self.dependency_threshold:.2f}, "
+                f"and={self.and_threshold:.2f}, loop2={self.loop_two_threshold:.2f})..."
+            )
+            result = run_heuristic_miner(
+                self.event_log,
+                dependency_threshold=self.dependency_threshold,
+                and_threshold=self.and_threshold,
+                loop_two_threshold=self.loop_two_threshold,
+                is_subset=self.is_subset,
+                subset_note=self.subset_note,
+            )
+            self.status_changed.emit(
+                f"Heuristic Miner selesai dalam {result['discovery_seconds']:.3f} detik."
             )
             self.succeeded.emit(result)
         except Exception as error:
