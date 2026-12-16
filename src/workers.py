@@ -21,7 +21,7 @@ from src.analysis_1122 import analyze_1122
 from src.contracts import AnalysisResult, DiscoveryResult, FilterRule
 from src.data_loader import get_trace_case_id, load_xes
 from src.disco_filters import apply_filter_chain
-from src.exporter import ExportError, export_results
+from src.exporter import ExportError, export_event_log_xes, export_results
 from src.heuristic_miner import run_heuristic_miner
 from src.model_evaluation import evaluate_all_models
 from src.overview import (
@@ -196,7 +196,7 @@ class DiscoFilterWorker(QThread):
     def run(self) -> None:
         try:
             self.status_changed.emit(
-                f"Menerapkan {len(self.rules)} aturan filter pada level case..."
+                f"Menerapkan {len(self.rules)} aturan filter..."
             )
             filtered_log, filter_result = apply_filter_chain(
                 self.base_event_log,
@@ -293,6 +293,33 @@ class ExportWorker(QThread):
             )
             self.status_changed.emit("Ekspor CSV selesai.")
             self.succeeded.emit(paths)
+        except (ExportError, ValueError, Exception) as error:
+            self.failed.emit(str(error))
+
+
+class ExportXesWorker(QThread):
+    """Worker thread untuk mengekspor event log aktif (sublog) ke format XES."""
+
+    status_changed = Signal(str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        event_log: Any,
+        output_path: str | Path,
+        parent: Any = None,
+    ) -> None:
+        super().__init__(parent)
+        self.event_log = event_log
+        self.output_path = str(output_path)
+
+    def run(self) -> None:
+        try:
+            self.status_changed.emit(f"Menulis berkas XES ke {Path(self.output_path).name}...")
+            written = export_event_log_xes(self.event_log, self.output_path)
+            self.status_changed.emit(f"Ekspor XES selesai: {written.name}")
+            self.succeeded.emit(written)
         except (ExportError, ValueError, Exception) as error:
             self.failed.emit(str(error))
 

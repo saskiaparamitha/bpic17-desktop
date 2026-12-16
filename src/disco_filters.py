@@ -1,29 +1,37 @@
 """
-Mesin filter event log general-purpose level case/trace bergaya Fluxicon Disco.
+Mesin filter event log general-purpose bergaya Fluxicon Disco (Case-Level & Event-Level).
 
-Menyediakan 6 jenis filter standar process mining yang bekerja secara dinamis
-pada sembarang berkas XES (BPIC17, Sepsis Log, maupun event log lainnya):
-1. attribute   : Attribute Filter (Mandatory / Case Contains atau Forbidden / Exclude)
-2. endpoints   : Endpoints Filter (Start Activity dan/atau End Activity)
-3. follower    : Follower & Rework Filter (Eventually/Directly Follows, Min Occurrences,
-                 filter Lifecycle, dan syarat Same/Different Resource)
-4. performance : Performance Filter (rentang Case Duration & panjang trace)
-5. timeframe   : Timeframe Filter (rentang waktu Contained / Intersecting)
-6. variation   : Variation & Case ID Filter (Top-K Variants, urutan variant, atau Case ID)
+Menyediakan 7 jenis filter standar process mining yang bekerja secara dinamis
+pada sembarang berkas XES (BPIC12, BPIC17, Sepsis Log, maupun event log lainnya):
+1. attribute      : Attribute Filter (Case-Level: Mandatory/Forbidden pada trace utuh, atau
+                    Event-Level: Keep/Remove event dengan Exact/Starts-with/Contains)
+2. case_attribute : Case Attribute Filter (atribut level case/trace, mendukung rentang
+                    numerik inklusif Min..Max maupun pencocokan teks)
+3. endpoints      : Endpoints Filter (Start Activity dan/atau End Activity)
+4. follower       : Follower & Rework Filter (Eventually/Directly Follows, Min Occurrences,
+                    filter Lifecycle, dan syarat Same/Different Resource)
+5. performance    : Performance Filter (rentang Case Duration & panjang trace)
+6. timeframe      : Timeframe Filter (Intersecting, Contained, Started in, Finished in,
+                    dengan opsi zona waktu asli log maupun UTC)
+7. variation      : Variation & Case ID Filter (Top-K Variants, urutan variant, atau Case ID)
 
 Prinsip integritas wajib:
-- Evaluasi selalu dilakukan pada level case unik (1 case dihitung maksimal 1 kali).
-- Trace yang lolos dipertahankan secara UTUH (tidak ada event yang dihapus) sehingga
-  perhitungan cycle time selalu akurat dari event pertama hingga event terakhir trace asli.
+- Evaluasi selalu memperhitungkan case unik (1 case dihitung maksimal 1 kali) tanpa
+  memutasi objek base_event_log asli.
+- Seluruh filter Case-Level mempertahankan trace secara UTUH (tidak menghapus event)
+  sehingga perhitungan cycle time akurat dari event pertama hingga event terakhir trace asli.
+- Filter Event-Level membuat salinan trace baru berisi event yang lolos dan otomatis
+  membuang trace yang menjadi kosong, sambil mempertahankan seluruh atribut trace.
 - Denominator persentase selalu merujuk pada total seluruh case unik log dasar sebelum filter.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 from typing import Any
 
-from pm4py.objects.log.obj import EventLog
+from pm4py.objects.log.obj import Event, EventLog, Trace
 
 from src.contracts import AnalysisResult, FilterRule, create_analysis_result
 from src.data_loader import get_event_resource, get_trace_case_id
@@ -35,7 +43,8 @@ from src.overview import (
 )
 
 FILTER_TYPE_LABELS = {
-    "attribute": "Attribute Filter (Contains / Exclude)",
+    "attribute": "Attribute Filter (Case / Event — Contains / Keep / Exclude)",
+    "case_attribute": "Case Attribute Filter (Atribut Case / Rentang Numerik)",
     "endpoints": "Endpoints Filter (Start / End Activity)",
     "follower": "Follower & Rework Filter (Urutan / Pengulangan / Resource)",
     "performance": "Performance Filter (Durasi Case / Jumlah Event)",
@@ -58,14 +67,84 @@ def _clean_text(value: Any) -> str:
     return str(value).strip()
 
 
-def _to_utc_datetime(value: Any) -> datetime:
-    if isinstance(value, str):
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    elif isinstance(value, datetime):
-        parsed = value
-    else:
-        raise ValueError(f"Format waktu tidak valid: {value}")
+def _parse_numeric_value(raw: Any) -> float | None:
+    """Mengonversi nilai numerik (int, float, atau string angka) ke float finite."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
 
+
+def _match_text_values(
+    val_str: str,
+    targets: list[str],
+    match_type: str = "exact",
+    case_insensitive: bool = False,
+) -> bool:
+    """Mencocokkan teks terhadap daftar target (exact, startswith, atau contains)."""
+    if not targets:
+        return False
+    cmp_val = val_str.casefold() if case_insensitive else val_str
+    cmp_targets = [t.casefold() for t in targets] if case_insensitive else targets
+    mtype = str(match_type or "exact").strip().lower()
+    if mtype == "startswith":
+        return any(cmp_val.startswith(t) for t in cmp_targets)
+    if mtype == "contains":
+        return any(t in cmp_val for t in cmp_targets)
+    return cmp_val in set(cmp_targets)
+
+
+def _parse_raw_datetime(value: Any) -> datetime:
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    if isinstance(value, datetime):
+        return value
+    raise ValueError(f"Format waktu tidak valid: {value}")
+
+
+def _to_utc_datetime(value: Any) -> datetime:
+    parsed = _parse_raw_datetime(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _to_comparable_datetime(
+    value: Any,
+    *,
+    use_original_timezone: bool,
+    is_end_bound: bool = False,
+) -> datetime:
+    """
+    Menyiapkan objek datetime pembanding untuk Timeframe Filter.
+    - Jika `use_original_timezone=True`, mempertahankan wall-clock tanggal/jam pada zona
+      waktu asli event (tanpa menggeser jam ke UTC).
+    - Jika `is_end_bound=True` dan masukan string tidak memiliki sub-detik (mis. 23:59:59),
+      batas akhir diperluas sampai 999999 mikrodetik agar milidetik pada detik terakhir tercakup.
+    """
+    parsed = _parse_raw_datetime(value)
+    if (
+        is_end_bound
+        and isinstance(value, str)
+        and "." not in value
+        and parsed.microsecond == 0
+    ):
+        parsed = parsed.replace(microsecond=999999)
+
+    if use_original_timezone:
+        return parsed.replace(tzinfo=None)
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -111,6 +190,14 @@ def _build_evidence_row(
     return row
 
 
+def _normalize_values_list(raw_values: Any) -> list[str]:
+    if raw_values is None:
+        return []
+    if isinstance(raw_values, str):
+        return [v.strip() for v in raw_values.split(",") if v.strip()]
+    return [str(v).strip() for v in raw_values if str(v).strip()]
+
+
 def _eval_attribute_rule(
     case_id: str,
     ordered: list[tuple[int, Any]],
@@ -118,20 +205,13 @@ def _eval_attribute_rule(
     default_resource_attr: str | None,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     attribute = _clean_text(params.get("attribute") or "concept:name")
-    raw_values = params.get("values") or []
-    if isinstance(raw_values, str):
-        raw_values = [v.strip() for v in raw_values.split(",") if v.strip()]
+    targets = _normalize_values_list(params.get("values"))
     mode = str(params.get("mode") or "mandatory").strip().lower()
+    match_type = str(params.get("match_type") or "exact").strip().lower()
     case_insensitive = bool(params.get("case_insensitive", False))
 
-    if not raw_values:
+    if not targets:
         return True, [], {}
-
-    target_set = (
-        {str(v).strip().casefold() for v in raw_values}
-        if case_insensitive
-        else {str(v).strip() for v in raw_values}
-    )
 
     matched: list[tuple[int, Any, str]] = []
     for pos, ev in ordered:
@@ -141,11 +221,10 @@ def _eval_attribute_rule(
         if raw_val is None:
             continue
         val_str = str(raw_val).strip()
-        cmp_val = val_str.casefold() if case_insensitive else val_str
-        if cmp_val in target_set:
+        if _match_text_values(val_str, targets, match_type, case_insensitive):
             matched.append((pos, ev, val_str))
 
-    if mode == "forbidden":
+    if mode in ("forbidden", "remove", "exclude"):
         if matched:
             return False, [], {}
         first_pos, first_ev = ordered[0]
@@ -156,7 +235,7 @@ def _eval_attribute_rule(
                     case_id,
                     first_pos,
                     first_ev,
-                    f"Lolos pengecualian: tidak memuat {attribute} dalam {list(raw_values)}",
+                    f"Lolos pengecualian: tidak memuat {attribute} ({match_type}) dalam {targets}",
                     resource_attr=default_resource_attr,
                 )
             ],
@@ -167,17 +246,163 @@ def _eval_attribute_rule(
     if not matched:
         return False, [], {}
 
+    op_lbl = {"startswith": "starts with", "contains": "contains"}.get(match_type, "==")
     ev_rows = [
         _build_evidence_row(
             case_id,
             pos,
             ev,
-            f"Attribute '{attribute}' == '{val_str}' (Contains)",
+            f"Attribute '{attribute}' {op_lbl} '{val_str}' (Contains)",
             resource_attr=default_resource_attr,
         )
         for pos, ev, val_str in matched
     ]
     return True, ev_rows, {"matched_event_count": len(matched)}
+
+
+def _eval_event_attribute_filter(
+    case_id: str,
+    trace: Any,
+    ordered: list[tuple[int, Any]],
+    params: dict[str, Any],
+    default_resource_attr: str | None,
+) -> tuple[bool, Trace | None, list[tuple[int, Any]], list[dict[str, Any]], dict[str, Any], bool]:
+    """
+    Filter Attribute pada level EVENT (seperti Keep/Remove Events di Fluxicon Disco).
+    Menyaring event di dalam trace dan otomatis membuang case jika tidak ada event tersisa.
+    Atribut level trace (mis. Case ID, AMOUNT_REQ) tetap dipertahankan utuh.
+    """
+    attribute = _clean_text(params.get("attribute") or "concept:name")
+    targets = _normalize_values_list(params.get("values"))
+    mode = str(params.get("mode") or "keep").strip().lower()
+    match_type = str(params.get("match_type") or "exact").strip().lower()
+    case_insensitive = bool(params.get("case_insensitive", False))
+
+    if not targets:
+        return True, trace, ordered, [], {}, False
+
+    remove_mode = mode in ("remove", "forbidden", "exclude")
+    kept_events: list[Any] = []
+
+    for _, ev in ordered:
+        raw_val = ev.get(attribute)
+        if raw_val is None and attribute == "org:resource" and default_resource_attr:
+            raw_val = ev.get(default_resource_attr)
+        is_match = (
+            raw_val is not None
+            and _match_text_values(str(raw_val).strip(), targets, match_type, case_insensitive)
+        )
+        if (not is_match) if remove_mode else is_match:
+            kept_events.append(Event(dict(ev)))
+
+    if not kept_events:
+        return False, None, [], [], {}, True
+
+    new_trace = Trace(attributes=dict(getattr(trace, "attributes", {}) or {}))
+    for ev_copy in kept_events:
+        new_trace.append(ev_copy)
+
+    new_ordered = [(pos, ev) for pos, ev in enumerate(new_trace, start=1)]
+    action_lbl = "Remove events" if remove_mode else "Keep events"
+    op_lbl = {"startswith": "starts with", "contains": "contains"}.get(match_type, "==")
+    note = f"Event-level ({action_lbl}): {attribute} {op_lbl} {targets}"
+    ev_rows = [
+        _build_evidence_row(
+            case_id,
+            pos,
+            ev,
+            note,
+            resource_attr=default_resource_attr,
+        )
+        for pos, ev in new_ordered
+    ]
+    return (
+        True,
+        new_trace,
+        new_ordered,
+        ev_rows,
+        {"matched_event_count": len(new_ordered), "event_filtered": True},
+        True,
+    )
+
+
+def _eval_case_attribute_rule(
+    case_id: str,
+    trace: Any,
+    ordered: list[tuple[int, Any]],
+    params: dict[str, Any],
+    default_resource_attr: str | None,
+) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
+    """
+    Filter pada atribut level CASE/TRACE (mis. AMOUNT_REQ, RequestedAmount, LoanGoal).
+    Mendukung rentang numerik inklusif (min_value <= x <= max_value) serta pencocokan teks,
+    dengan tetap mempertahankan seluruh event pada trace secara utuh.
+    """
+    attribute = _clean_text(params.get("attribute"))
+    if not attribute:
+        return True, [], {}
+
+    mode = str(params.get("mode") or "range").strip().lower()
+    trace_attrs = getattr(trace, "attributes", {}) or {}
+    raw_val = trace_attrs.get(attribute)
+    if raw_val is None and attribute == "concept:name":
+        raw_val = get_trace_case_id(trace)
+
+    first_pos, first_ev = ordered[0]
+
+    if mode in ("range", "range_exclude"):
+        min_v = _parse_numeric_value(params.get("min_value"))
+        max_v = _parse_numeric_value(params.get("max_value"))
+        if min_v is None and max_v is None:
+            return True, [], {}
+
+        num = _parse_numeric_value(raw_val)
+        if num is None:
+            in_range = False
+        else:
+            min_ok = (num >= min_v) if min_v is not None else True
+            max_ok = (num <= max_v) if max_v is not None else True
+            in_range = min_ok and max_ok
+
+        passed = (not in_range) if mode == "range_exclude" else in_range
+        if not passed:
+            return False, [], {}
+
+        bounds_txt = f"[{min_v if min_v is not None else '-∞'}, {max_v if max_v is not None else '+∞'}]"
+        relation_txt = "di luar rentang" if mode == "range_exclude" else "dalam rentang inklusif"
+        note = f"Case attribute '{attribute}' = {raw_val} ({relation_txt} {bounds_txt})"
+        return (
+            True,
+            [_build_evidence_row(case_id, first_pos, first_ev, note, resource_attr=default_resource_attr)],
+            {"matched_event_count": 1, f"case:{attribute}": raw_val},
+        )
+
+    # Mode kategorikal / teks pada atribut case
+    targets = _normalize_values_list(params.get("values"))
+    if not targets:
+        return True, [], {}
+
+    match_type = str(params.get("match_type") or "exact").strip().lower()
+    case_insensitive = bool(params.get("case_insensitive", False))
+    is_match = (
+        raw_val is not None
+        and _match_text_values(str(raw_val).strip(), targets, match_type, case_insensitive)
+    )
+    exclude_mode = mode in ("forbidden", "exclude", "remove")
+    passed = (not is_match) if exclude_mode else is_match
+    if not passed:
+        return False, [], {}
+
+    op_lbl = {"startswith": "starts with", "contains": "contains"}.get(match_type, "==")
+    note = (
+        f"Case attribute '{attribute}' = '{raw_val}' "
+        f"({'tidak cocok' if exclude_mode else op_lbl} {targets})"
+    )
+    return (
+        True,
+        [_build_evidence_row(case_id, first_pos, first_ev, note, resource_attr=default_resource_attr)],
+        {"matched_event_count": 1, f"case:{attribute}": raw_val},
+    )
 
 
 def _eval_endpoints_rule(
@@ -492,6 +717,24 @@ def _eval_performance_rule(
     return True, ev_rows, {"matched_event_count": len(ev_rows)}
 
 
+def _resolve_timeframe_original_tz(params: dict[str, Any]) -> bool:
+    """
+    Menentukan apakah perbandingan Timeframe memakai zona waktu asli event log.
+    Jika parameter `use_original_timezone` tidak diisi secara eksplisit, batas waktu
+    yang membawa offset eksplisit (mis. +00:00) memakai UTC demi kompatibilitas mundur,
+    sedangkan batas lokal/naive memakai zona waktu asli.
+    """
+    if "use_original_timezone" in params and params["use_original_timezone"] is not None:
+        return bool(params["use_original_timezone"])
+    for key in ("start_time", "end_time"):
+        bound = params.get(key)
+        if bound is not None:
+            parsed = _parse_raw_datetime(bound)
+            if parsed.tzinfo is not None:
+                return False
+    return True
+
+
 def _eval_timeframe_rule(
     case_id: str,
     ordered: list[tuple[int, Any]],
@@ -505,16 +748,45 @@ def _eval_timeframe_rule(
     if start_bound is None and end_bound is None:
         return True, [], {}
 
-    start_dt = _to_utc_datetime(start_bound) if start_bound is not None else None
-    end_dt = _to_utc_datetime(end_bound) if end_bound is not None else None
+    use_orig_tz = _resolve_timeframe_original_tz(params)
+    start_dt = (
+        _to_comparable_datetime(
+            start_bound, use_original_timezone=use_orig_tz, is_end_bound=False
+        )
+        if start_bound is not None
+        else None
+    )
+    end_dt = (
+        _to_comparable_datetime(
+            end_bound, use_original_timezone=use_orig_tz, is_end_bound=True
+        )
+        if end_bound is not None
+        else None
+    )
 
     first_pos, first_ev = ordered[0]
     last_pos, last_ev = ordered[-1]
-    case_start = _to_utc_datetime(get_event_timestamp(first_ev))
-    case_end = _to_utc_datetime(get_event_timestamp(last_ev))
+    case_start = _to_comparable_datetime(
+        get_event_timestamp(first_ev), use_original_timezone=use_orig_tz
+    )
+    case_end = _to_comparable_datetime(
+        get_event_timestamp(last_ev), use_original_timezone=use_orig_tz
+    )
 
     if mode == "contained":
         if start_dt is not None and case_start < start_dt:
+            return False, [], {}
+        if end_dt is not None and case_end > end_dt:
+            return False, [], {}
+    elif mode == "started_in":
+        # Event pertama berada di dalam rentang [start_dt, end_dt]; semua event case dipertahankan
+        if start_dt is not None and case_start < start_dt:
+            return False, [], {}
+        if end_dt is not None and case_start > end_dt:
+            return False, [], {}
+    elif mode == "finished_in":
+        # Event terakhir berada di dalam rentang [start_dt, end_dt]; semua event case dipertahankan
+        if start_dt is not None and case_end < start_dt:
             return False, [], {}
         if end_dt is not None and case_end > end_dt:
             return False, [], {}
@@ -525,10 +797,16 @@ def _eval_timeframe_rule(
         if end_dt is not None and case_start > end_dt:
             return False, [], {}
 
-    note = f"Timeframe ({mode}): {format_timestamp(get_event_timestamp(first_ev))} -> {format_timestamp(get_event_timestamp(last_ev))}"
+    tz_tag = "zona waktu asli" if use_orig_tz else "UTC"
+    note = (
+        f"Timeframe ({mode}, {tz_tag}): "
+        f"{format_timestamp(get_event_timestamp(first_ev))} -> "
+        f"{format_timestamp(get_event_timestamp(last_ev))}"
+    )
+    ev_pos, ev_obj = (last_pos, last_ev) if mode == "finished_in" else (first_pos, first_ev)
     return (
         True,
-        [_build_evidence_row(case_id, first_pos, first_ev, note, resource_attr=default_resource_attr)],
+        [_build_evidence_row(case_id, ev_pos, ev_obj, note, resource_attr=default_resource_attr)],
         {"matched_event_count": 1},
     )
 
@@ -541,8 +819,27 @@ def describe_filter_rule(rule: FilterRule) -> str:
     rtype = rule["rule_type"]
     p = rule.get("params") or {}
     if rtype == "attribute":
-        mode_lbl = "Exclude" if str(p.get("mode", "")).lower() == "forbidden" else "Contains"
-        return f"Attribute ({mode_lbl}): {p.get('attribute', 'concept:name')} in {p.get('values', [])}"
+        scope = str(p.get("scope") or "case").strip().lower()
+        mode_raw = str(p.get("mode") or ("keep" if scope == "event" else "mandatory")).strip().lower()
+        mtype = str(p.get("match_type") or "exact").strip().lower()
+        op_lbl = {"startswith": "starts with", "contains": "contains"}.get(mtype, "in")
+        if scope == "event":
+            action = "Remove Events" if mode_raw in ("remove", "forbidden", "exclude") else "Keep Events"
+            return f"Event Attribute ({action}): {p.get('attribute', 'concept:name')} {op_lbl} {p.get('values', [])}"
+        mode_lbl = "Exclude" if mode_raw in ("forbidden", "remove", "exclude") else "Contains"
+        return f"Attribute ({mode_lbl}): {p.get('attribute', 'concept:name')} {op_lbl} {p.get('values', [])}"
+    if rtype == "case_attribute":
+        attr = p.get("attribute", "")
+        mode_raw = str(p.get("mode") or "range").strip().lower()
+        if mode_raw in ("range", "range_exclude"):
+            lo = p.get("min_value")
+            hi = p.get("max_value")
+            tag = "Exclude Range" if mode_raw == "range_exclude" else "Range"
+            return f"Case Attribute ({tag}): {attr} ∈ [{lo if lo is not None else '-∞'}, {hi if hi is not None else '+∞'}]"
+        mtype = str(p.get("match_type") or "exact").strip().lower()
+        op_lbl = {"startswith": "starts with", "contains": "contains"}.get(mtype, "in")
+        tag = "Exclude" if mode_raw in ("forbidden", "exclude", "remove") else "Keep"
+        return f"Case Attribute ({tag}): {attr} {op_lbl} {p.get('values', [])}"
     if rtype == "endpoints":
         parts = []
         if p.get("start_activities"):
@@ -562,10 +859,36 @@ def describe_filter_rule(rule: FilterRule) -> str:
             f"events=[{p.get('min_events')}, {p.get('max_events')}]"
         )
     if rtype == "timeframe":
-        return f"Timeframe ({p.get('mode', 'intersecting')}): {p.get('start_time')} .. {p.get('end_time')}"
+        tz_lbl = "orig TZ" if _resolve_timeframe_original_tz(p) else "UTC"
+        st = p.get("start_time") or "-∞"
+        en = p.get("end_time") or "+∞"
+        return f"Timeframe ({p.get('mode', 'intersecting')}, {tz_lbl}): {st} .. {en}"
     if rtype == "variation":
         return f"Variation: top_k={p.get('top_k_variants')}, case_ids={len(p.get('case_ids') or [])}"
     return f"Filter ({rtype})"
+
+
+def _compute_variation_allowed_cases(
+    working_traces: list[Any],
+    params: dict[str, Any],
+) -> set[str]:
+    allowed: set[str] = set()
+    explicit_cids = [str(c).strip() for c in (params.get("case_ids") or []) if str(c).strip()]
+    if explicit_cids:
+        allowed.update(explicit_cids)
+    top_k = params.get("top_k_variants")
+    selected_seqs = params.get("variant_sequences")
+    if top_k is not None or selected_seqs:
+        variants = extract_trace_variants(working_traces)
+        if top_k is not None:
+            for v in variants[: int(top_k)]:
+                allowed.update(v["case_ids"])
+        if selected_seqs:
+            seq_set = {tuple(s) for s in selected_seqs}
+            for v in variants:
+                if v["activities"] in seq_set:
+                    allowed.update(v["case_ids"])
+    return allowed
 
 
 def apply_filter_chain(
@@ -576,51 +899,19 @@ def apply_filter_chain(
     default_resource_attr: str | None = None,
 ) -> tuple[EventLog, AnalysisResult]:
     """
-    Menerapkan daftar FilterRule secara berantai (logical AND) pada level case/trace.
+    Menerapkan daftar FilterRule secara berantai (sequential pipeline / logical AND).
 
-    Mengembalikan:
-        (filtered_event_log, analysis_result)
-        - filtered_event_log berisi trace asli secara UTUH untuk setiap case yang lolos.
-        - analysis_result mengikuti kontrak AnalysisResult standar (denominator = total case
-          pada base_event_log sebelum difilter).
+    - Filter Case-Level menjaga trace asli tetap UTUH tanpa menghapus event.
+    - Filter Event-Level menyaring event di dalam trace ke objek Trace baru dan
+      membuang trace yang menjadi kosong tanpa memutasi base_event_log.
+    - Denominator persentase selalu merujuk pada total case unik pada base_event_log.
     """
     if base_event_log is None:
         raise ValueError("Objek base_event_log tidak boleh None.")
 
-    # Pra-hitung pemetaan variant jika ada aturan variation
-    variation_allowed_cases: dict[int, set[str]] = {}
-    for idx, rule in enumerate(rules):
-        if rule["rule_type"] == "variation":
-            p = rule.get("params") or {}
-            allowed: set[str] = set()
-            explicit_cids = [str(c).strip() for c in (p.get("case_ids") or []) if str(c).strip()]
-            if explicit_cids:
-                allowed.update(explicit_cids)
-            top_k = p.get("top_k_variants")
-            selected_seqs = p.get("variant_sequences")
-            if top_k is not None or selected_seqs:
-                variants = extract_trace_variants(base_event_log)
-                if top_k is not None:
-                    for v in variants[: int(top_k)]:
-                        allowed.update(v["case_ids"])
-                if selected_seqs:
-                    seq_set = {tuple(s) for s in selected_seqs}
-                    for v in variants:
-                        if v["activities"] in seq_set:
-                            allowed.update(v["case_ids"])
-            variation_allowed_cases[idx] = allowed
-
-    filtered_log = EventLog(
-        attributes=dict(getattr(base_event_log, "attributes", {}) or {})
-    )
+    # Kumpulkan trace unik non-kosong dari base_event_log
     seen_case_ids: set[str] = set()
-    total_cases = 0
-
-    case_ids: list[str] = []
-    durations: list[float] = []
-    per_case: list[dict[str, Any]] = []
-    evidence: list[dict[str, Any]] = []
-
+    active_items: list[dict[str, Any]] = []
     for trace in base_event_log:
         if len(trace) == 0:
             continue
@@ -631,23 +922,69 @@ def apply_filter_chain(
         if case_id in seen_case_ids:
             continue
         seen_case_ids.add(case_id)
-        total_cases += 1
-
         ordered = _ordered_events_with_pos(trace)
-        duration_days = calculate_case_duration(trace)
-        dur_val = float(duration_days) if duration_days is not None else 0.0
+        dur = calculate_case_duration(trace)
+        active_items.append(
+            {
+                "case_id": case_id,
+                "original_trace": trace,
+                "working_trace": trace,
+                "ordered": ordered,
+                "duration_days": float(dur) if dur is not None else 0.0,
+                "evidence": [],
+                "extra": {},
+                "event_mutated": False,
+            }
+        )
 
-        passed_all = True
-        case_evidence: list[dict[str, Any]] = []
-        extra_per_case: dict[str, Any] = {}
+    total_cases = len(active_items)
 
-        for r_idx, rule in enumerate(rules):
-            rtype = rule["rule_type"]
-            params = rule.get("params") or {}
+    # Jalankan setiap aturan filter secara berurutan pada trace yang masih lolos
+    for rule in rules:
+        rtype = rule["rule_type"]
+        params = rule.get("params") or {}
+
+        allowed_variation: set[str] | None = None
+        if rtype == "variation":
+            allowed_variation = _compute_variation_allowed_cases(
+                [item["working_trace"] for item in active_items],
+                params,
+            )
+
+        next_items: list[dict[str, Any]] = []
+        for item in active_items:
+            case_id = item["case_id"]
+            working_trace = item["working_trace"]
+            ordered = item["ordered"]
+            dur_val = item["duration_days"]
+
+            if rtype == "attribute" and str(params.get("scope") or "case").strip().lower() == "event":
+                ok, new_trace, new_ordered, evs, meta, mutated = _eval_event_attribute_filter(
+                    case_id, working_trace, ordered, params, default_resource_attr
+                )
+                if not ok or new_trace is None:
+                    continue
+                if mutated:
+                    item["working_trace"] = new_trace
+                    item["ordered"] = new_ordered
+                    new_dur = calculate_case_duration(new_trace)
+                    item["duration_days"] = float(new_dur) if new_dur is not None else 0.0
+                    item["event_mutated"] = True
+                    # Ganti indeks evidence lama karena posisi event dalam trace telah berubah
+                    item["evidence"] = list(evs)
+                else:
+                    item["evidence"].extend(evs)
+                item["extra"].update(meta)
+                next_items.append(item)
+                continue
 
             if rtype == "attribute":
                 ok, evs, meta = _eval_attribute_rule(
                     case_id, ordered, params, default_resource_attr
+                )
+            elif rtype == "case_attribute":
+                ok, evs, meta = _eval_case_attribute_rule(
+                    case_id, working_trace, ordered, params, default_resource_attr
                 )
             elif rtype == "endpoints":
                 ok, evs, meta = _eval_endpoints_rule(
@@ -666,8 +1003,7 @@ def apply_filter_chain(
                     case_id, ordered, params, default_resource_attr
                 )
             elif rtype == "variation":
-                allowed = variation_allowed_cases.get(r_idx, set())
-                ok = case_id in allowed
+                ok = case_id in (allowed_variation or set())
                 evs = (
                     [
                         _build_evidence_row(
@@ -686,19 +1022,36 @@ def apply_filter_chain(
                 raise ValueError(f"Tipe filter tidak dikenal: {rtype}")
 
             if not ok:
-                passed_all = False
-                break
-            case_evidence.extend(evs)
-            extra_per_case.update(meta)
+                continue
+            item["evidence"].extend(evs)
+            item["extra"].update(meta)
+            next_items.append(item)
 
-        if not passed_all:
-            continue
+        active_items = next_items
 
-        # Trace asli dipertahankan utuh (tidak memotong event)
-        filtered_log.append(trace)
+    filtered_log = EventLog(
+        attributes=dict(getattr(base_event_log, "attributes", {}) or {})
+    )
+    case_ids: list[str] = []
+    durations: list[float] = []
+    per_case: list[dict[str, Any]] = []
+    evidence: list[dict[str, Any]] = []
+    total_events_after = 0
+
+    for item in active_items:
+        final_trace = (
+            item["working_trace"] if item["event_mutated"] else item["original_trace"]
+        )
+        ordered = item["ordered"]
+        dur_val = item["duration_days"]
+        case_id = item["case_id"]
+        case_evidence = item["evidence"]
+
+        filtered_log.append(final_trace)
         case_ids.append(case_id)
         durations.append(dur_val)
         evidence.extend(case_evidence)
+        total_events_after += len(ordered)
 
         first_ev = ordered[0][1]
         last_ev = ordered[-1][1]
@@ -712,7 +1065,7 @@ def apply_filter_chain(
             "last_activity": _clean_text(last_ev.get("concept:name")),
             "matched_event_count": len(case_evidence),
         }
-        pc_entry.update(extra_per_case)
+        pc_entry.update(item["extra"])
         per_case.append(pc_entry)
 
     matched_cases = len(case_ids)
@@ -730,6 +1083,7 @@ def apply_filter_chain(
         summary={
             "case_count": matched_cases,
             "total_cases": total_cases,
+            "total_events": total_events_after,
             "denominator": total_cases,
             "percentage": percentage,
             "mean_cycle_time_days": mean_days,

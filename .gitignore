@@ -1,5 +1,6 @@
 # Dataset
 data/*.xes
+data/*.gz
 
 # Python virtual environment
 .venv/

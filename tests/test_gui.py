@@ -176,6 +176,34 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
     assert (export_dir / "loan_sample_summary.csv").is_file()
     assert (export_dir / "loan_sample_case_evidence.csv").is_file()
 
+    # 5.5. Uji Event-Level Prefix Filter (A_) & Ekspor Sublog ke .xes langsung dari GUI
+    win.apply_filter_rules(
+        [
+            create_filter_rule(
+                "attribute",
+                "Event Keep A_",
+                {
+                    "scope": "event",
+                    "attribute": "concept:name",
+                    "mode": "keep",
+                    "match_type": "startswith",
+                    "values": ["A_"],
+                },
+            )
+        ],
+        result_code="EVENT_PREFIX_A",
+    )
+    _wait_until(
+        qapp,
+        lambda: win._active_worker is None and win._active_filter_result is not None,
+    )
+    assert win._active_filter_result["summary"]["case_count"] == 2
+    assert win._active_filter_result["summary"]["total_events"] == 2
+    exported_xes = tmp_path / "sublog_A.xes"
+    win.export_active_log_to_xes(exported_xes)
+    _wait_until(qapp, lambda: win._active_worker is None)
+    assert exported_xes.is_file()
+
     # 6. Reset Filter mengembalikan log penuh (2 / 2 cases)
     win.reset_filters()
     _wait_until(
@@ -245,6 +273,8 @@ def test_gui_disco_general_purpose_workflow(qapp, tmp_path, monkeypatch):
     assert win.case_explorer.trace_table.item(0, 5).text() == "A"
 
     win.close()
+    win.deleteLater()
+    qapp.processEvents()
 
 
 def test_about_dialog_shows_python_and_pm4py_versions(qapp):
@@ -255,3 +285,87 @@ def test_about_dialog_shows_python_and_pm4py_versions(qapp):
     assert platform.python_version() in labels_text
     assert pm4py.__version__ in labels_text
     dlg.close()
+
+
+def test_gui_new_general_purpose_filter_forms_and_xes_export(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(lambda *a, **k: QMessageBox.Ok))
+    monkeypatch.setattr(QMessageBox, "information", staticmethod(lambda *a, **k: QMessageBox.Ok))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: QMessageBox.Ok))
+
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<log xes.version="1.0" xmlns="http://www.xes-standard.org/">
+  <trace>
+    <string key="concept:name" value="C1"/>
+    <string key="AMOUNT_REQ" value="15000"/>
+    <event>
+      <string key="concept:name" value="A_SUBMITTED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-11-01T00:30:00+01:00"/>
+    </event>
+    <event>
+      <string key="concept:name" value="W_Task"/>
+      <string key="lifecycle:transition" value="SCHEDULE"/>
+      <date key="time:timestamp" value="2011-12-02T10:00:00+01:00"/>
+    </event>
+  </trace>
+  <trace>
+    <string key="concept:name" value="C2"/>
+    <string key="AMOUNT_REQ" value="30000"/>
+    <event>
+      <string key="concept:name" value="A_SUBMITTED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-10-31T23:30:00+01:00"/>
+    </event>
+  </trace>
+</log>
+"""
+    xes_path = tmp_path / "bpic12_gui.xes"
+    xes_path.write_text(xml, encoding="utf-8")
+
+    win = MainWindow()
+    win.show()
+    win.load_xes_file(xes_path)
+    _wait_until(qapp, lambda: win._active_worker is None and win._prepared_info is not None)
+
+    # 1. Event-Level Prefix Form (A_)
+    win.filter_type_combo.setCurrentIndex(win.filter_type_combo.findData("attribute"))
+    win.f_attr_scope.setCurrentIndex(win.f_attr_scope.findData("event"))
+    win.f_attr_name.setCurrentIndex(win.f_attr_name.findData("concept:name"))
+    win.f_attr_mode.setCurrentIndex(win.f_attr_mode.findData("keep"))
+    win.f_attr_match.setCurrentIndex(win.f_attr_match.findData("startswith"))
+    win.f_attr_value.setCurrentText("A_")
+    win.apply_single_current_rule()
+    _wait_until(qapp, lambda: win._active_worker is None and win._active_filter_result is not None)
+    assert win._active_filter_result["summary"]["case_count"] == 2
+    assert win._active_filter_result["summary"]["total_events"] == 2
+
+    # 2. Case Attribute Numeric Range Form (AMOUNT_REQ 10000..20000)
+    win.filter_type_combo.setCurrentIndex(win.filter_type_combo.findData("case_attribute"))
+    assert win.f_case_attr_name.findData("AMOUNT_REQ") >= 0
+    win.f_case_attr_name.setCurrentIndex(win.f_case_attr_name.findData("AMOUNT_REQ"))
+    win.f_case_attr_mode.setCurrentIndex(win.f_case_attr_mode.findData("range"))
+    win.f_case_use_min.setChecked(True)
+    win.f_case_use_max.setChecked(True)
+    win.f_case_min_val.setValue(10000.0)
+    win.f_case_max_val.setValue(20000.0)
+    win.apply_single_current_rule()
+    _wait_until(qapp, lambda: win._active_worker is None)
+    assert win._active_filter_result["case_ids"] == ["C1"]
+
+    # 3. Timeframe Started in Nov 2011 (Original TZ)
+    from PySide6.QtCore import QDateTime
+
+    win.filter_type_combo.setCurrentIndex(win.filter_type_combo.findData("timeframe"))
+    win.f_tf_mode.setCurrentIndex(win.f_tf_mode.findData("started_in"))
+    win.f_tf_use_start.setChecked(True)
+    win.f_tf_use_end.setChecked(True)
+    win.f_tf_start.setDateTime(QDateTime(2011, 11, 1, 0, 0, 0))
+    win.f_tf_end.setDateTime(QDateTime(2011, 11, 30, 23, 59, 59))
+    win.f_tf_orig_tz.setChecked(True)
+    win.apply_single_current_rule()
+    _wait_until(qapp, lambda: win._active_worker is None)
+    assert win._active_filter_result["case_ids"] == ["C1"]
+
+    win.close()
+    win.deleteLater()
+    qapp.processEvents()

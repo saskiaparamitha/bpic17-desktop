@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pandas as pd
+import pm4py
 
 from src.overview import format_timestamp
 
@@ -263,3 +264,40 @@ def export_results(
         "summary": export_summary_csv(results, directory / summary_name),
         "case_evidence": export_case_evidence_csv(results, directory / evidence_name),
     }
+
+
+def export_event_log_xes(
+    event_log: Any,
+    output_path: str | Path,
+) -> Path:
+    """
+    Mengekspor EventLog PM4Py (mis. sublog hasil filter aktif) ke format XES (.xes / .xes.gz).
+
+    Mempertahankan seluruh atribut trace (termasuk Case ID dan case attributes)
+    serta atribut event dan offset zona waktu asli.
+    """
+    if event_log is None:
+        raise ValueError("Objek event_log tidak boleh bernilai None.")
+
+    try:
+        case_count = len(event_log)
+    except TypeError as error:
+        raise ValueError(f"Format event_log tidak valid untuk ekspor XES: {error}") from error
+
+    if case_count == 0:
+        raise ValueError("Event log kosong: tidak ada case untuk diekspor ke XES.")
+
+    destination = Path(output_path)
+    lower_name = destination.name.lower()
+    if not (lower_name.endswith(".xes") or lower_name.endswith(".xes.gz")):
+        destination = destination.with_suffix(".xes")
+
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pm4py.write_xes(event_log, str(destination))
+    except (OSError, ValueError, Exception) as error:
+        raise ExportError(
+            f"Gagal mengekspor event log XES ke {destination}: {error}"
+        ) from error
+
+    return destination

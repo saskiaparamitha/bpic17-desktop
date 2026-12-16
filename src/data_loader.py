@@ -8,13 +8,17 @@ serta deteksi dinamis atribut organisasi (org:resource maupun org:group seperti 
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import gzip
 import shutil
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import pm4py
+from pm4py.util.dt_parsing import parser as pm4py_dt_parser
 
 # Atribut wajib pada setiap event
 REQUIRED_EVENT_ATTRIBUTES = [
@@ -35,6 +39,38 @@ RESOURCE_CANDIDATE_ATTRIBUTES = (
 )
 
 _GZIP_MAGIC = b"\x1f\x8b"
+_XES_DT_LOCK = threading.Lock()
+
+
+def _parse_iso_preserving_timezone(raw_dt: str, fallback: Any) -> datetime:
+    """
+    Mem-parse timestamp ISO-8601 XES sambil mempertahankan offset zona waktu asli
+    (mis. +01:00 / +02:00 pada BPIC 2012) tanpa mengonversinya paksa ke UTC.
+    Jika timestamp tidak memiliki zona waktu (naive), diberi tzinfo UTC agar aman dibandingkan.
+    """
+    try:
+        text = raw_dt.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    except Exception:
+        return fallback(raw_dt)
+
+
+@contextmanager
+def _preserve_original_xes_timezones() -> Iterator[None]:
+    """Menjaga agar parser tanggal PM4Py mempertahankan zona waktu asli berkas XES."""
+    with _XES_DT_LOCK:
+        dt_mod = pm4py_dt_parser.get()
+        orig_apply = dt_mod.apply
+        dt_mod.apply = lambda raw_dt: _parse_iso_preserving_timezone(raw_dt, orig_apply)
+        try:
+            yield
+        finally:
+            dt_mod.apply = orig_apply
 
 
 def get_trace_case_id(trace: Any) -> Any:
@@ -85,18 +121,28 @@ def _is_gzip_file(path: Path) -> bool:
 
 def _read_xes_via_pm4py(path: Path) -> Any:
     """
-    Membaca berkas XES menggunakan PM4Py sebagai objek EventLog legacy.
+    Membaca berkas XES menggunakan PM4Py sebagai objek EventLog legacy
+    dengan mempertahankan offset zona waktu asli setiap timestamp.
     Jika berkas berformat GZIP (.xes.gz atau .xes terkompresi), otomatis didekompresi
     sementara ke berkas .xes agar pembacaan PM4Py selalu andal lintas platform.
     """
-    if _is_gzip_file(path):
-        with tempfile.TemporaryDirectory(prefix="xes_extract_") as tmp_dir:
-            extracted_path = Path(tmp_dir) / "extracted.xes"
-            with gzip.open(path, "rb") as gz_in, extracted_path.open("wb") as raw_out:
-                shutil.copyfileobj(gz_in, raw_out)
-            return pm4py.read_xes(str(extracted_path), return_legacy_log_object=True)
+    with _preserve_original_xes_timezones():
+        if _is_gzip_file(path):
+            with tempfile.TemporaryDirectory(prefix="xes_extract_") as tmp_dir:
+                extracted_path = Path(tmp_dir) / "extracted.xes"
+                with gzip.open(path, "rb") as gz_in, extracted_path.open("wb") as raw_out:
+                    shutil.copyfileobj(gz_in, raw_out)
+                return pm4py.read_xes(
+                    str(extracted_path),
+                    return_legacy_log_object=True,
+                    variant="iterparse",
+                )
 
-    return pm4py.read_xes(str(path), return_legacy_log_object=True)
+        return pm4py.read_xes(
+            str(path),
+            return_legacy_log_object=True,
+            variant="iterparse",
+        )
 
 
 def load_xes(file_path: str | Path) -> dict[str, Any]:
