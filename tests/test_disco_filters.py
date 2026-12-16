@@ -293,3 +293,251 @@ def test_process_map_dfg_and_overview_general_purpose(tmp_path):
     if ensure_graphviz_in_path():
         svg_bytes = dot_freq.pipe(format="svg")
         assert b"<svg" in svg_bytes
+
+
+def _write_bpic12_style_xes(tmp_path):
+    """Membuat XES sintetis dengan trace attribute AMOUNT_REQ, lifecycle SCHEDULE/START/COMPLETE, dan zona waktu +01:00."""
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<log xes.version="1.0" xmlns="http://www.xes-standard.org/">
+  <trace>
+    <string key="concept:name" value="APP_1"/>
+    <string key="AMOUNT_REQ" value="10000"/>
+    <event>
+      <string key="concept:name" value="A_SUBMITTED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-11-01T00:15:00.000+01:00"/>
+    </event>
+    <event>
+      <string key="concept:name" value="W_Nabellen"/>
+      <string key="lifecycle:transition" value="SCHEDULE"/>
+      <date key="time:timestamp" value="2011-11-02T10:00:00.000+01:00"/>
+    </event>
+    <event>
+      <string key="concept:name" value="A_CANCELLED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-12-05T09:00:00.000+01:00"/>
+    </event>
+  </trace>
+  <trace>
+    <string key="concept:name" value="APP_2"/>
+    <string key="AMOUNT_REQ" value="20000"/>
+    <event>
+      <string key="concept:name" value="A_SUBMITTED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-11-15T12:00:00.000+01:00"/>
+    </event>
+    <event>
+      <string key="concept:name" value="O_ACCEPTED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-11-20T12:00:00.000+01:00"/>
+    </event>
+    <event>
+      <string key="concept:name" value="A_APPROVED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-11-30T23:59:59.500+01:00"/>
+    </event>
+  </trace>
+  <trace>
+    <string key="concept:name" value="APP_3"/>
+    <string key="AMOUNT_REQ" value="25000"/>
+    <event>
+      <string key="concept:name" value="A_SUBMITTED"/>
+      <string key="lifecycle:transition" value="COMPLETE"/>
+      <date key="time:timestamp" value="2011-10-31T23:30:00.000+01:00"/>
+    </event>
+    <event>
+      <string key="concept:name" value="W_OnlyStart"/>
+      <string key="lifecycle:transition" value="START"/>
+      <date key="time:timestamp" value="2011-11-03T08:00:00.000+01:00"/>
+    </event>
+  </trace>
+  <trace>
+    <string key="concept:name" value="APP_4"/>
+    <string key="AMOUNT_REQ" value="15000"/>
+    <event>
+      <string key="concept:name" value="W_OnlySchedule"/>
+      <string key="lifecycle:transition" value="SCHEDULE"/>
+      <date key="time:timestamp" value="2011-11-10T10:00:00.000+01:00"/>
+    </event>
+  </trace>
+</log>
+"""
+    path = tmp_path / "bpic12_style.xes"
+    path.write_text(xml, encoding="utf-8")
+    return path
+
+
+def test_event_level_prefix_and_lifecycle_filters(tmp_path):
+    xes_path = _write_bpic12_style_xes(tmp_path)
+    loaded = load_xes(xes_path)
+    log = prepare_event_log(loaded)["event_log"]
+
+    # 1. Event-level Activity Prefix: hanya aktivitas berawalan A_ (trace kosong dibuang, log asli utuh)
+    f_a, res_a = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "attribute",
+                "Event Keep A_",
+                {
+                    "scope": "event",
+                    "attribute": "concept:name",
+                    "mode": "keep",
+                    "match_type": "startswith",
+                    "values": ["A_"],
+                },
+            )
+        ],
+    )
+    assert res_a["case_ids"] == ["APP_1", "APP_2", "APP_3"]  # APP_4 hanya punya W_ -> dibuang
+    assert all(
+        str(ev["concept:name"]).startswith("A_")
+        for tr in f_a
+        for ev in tr
+    )
+    assert f_a[0].attributes["AMOUNT_REQ"] == "10000"  # atribut trace tetap terjaga
+    assert len(log[0]) == 3  # log asli tidak termutasi
+
+    # 2. Event-level Lifecycle: hanya COMPLETE -> aktivitas W_Nabellen, W_OnlyStart, W_OnlySchedule hilang
+    f_lc, res_lc = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "attribute",
+                "Event Keep COMPLETE",
+                {
+                    "scope": "event",
+                    "attribute": "lifecycle:transition",
+                    "mode": "keep",
+                    "match_type": "exact",
+                    "values": ["COMPLETE"],
+                },
+            )
+        ],
+    )
+    assert res_lc["case_ids"] == ["APP_1", "APP_2", "APP_3"]
+    remaining_acts = {str(ev["concept:name"]) for tr in f_lc for ev in tr}
+    assert "W_Nabellen" not in remaining_acts
+    assert "W_OnlyStart" not in remaining_acts
+    assert "W_OnlySchedule" not in remaining_acts
+    assert {"A_SUBMITTED", "A_CANCELLED", "O_ACCEPTED", "A_APPROVED"} == remaining_acts
+
+
+def test_case_attribute_numeric_range_and_text_filters(tmp_path):
+    xes_path = _write_bpic12_style_xes(tmp_path)
+    log = prepare_event_log(load_xes(xes_path))["event_log"]
+
+    # Inclusive numeric range 10000 <= AMOUNT_REQ <= 20000 (nilai string angka di XES)
+    f_rng, res_rng = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "case_attribute",
+                "AMOUNT_REQ 10000..20000",
+                {
+                    "attribute": "AMOUNT_REQ",
+                    "mode": "range",
+                    "min_value": 10000,
+                    "max_value": 20000,
+                },
+            )
+        ],
+    )
+    assert res_rng["case_ids"] == ["APP_1", "APP_2", "APP_4"]  # APP_3 (25000) tidak masuk
+    assert len(f_rng[0]) == 3  # trace tetap utuh
+
+    # Rantai Case Attribute + Mandatory A_APPROVED
+    _, res_app = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "case_attribute",
+                "AMOUNT_REQ 10000..20000",
+                {"attribute": "AMOUNT_REQ", "mode": "range", "min_value": 10000, "max_value": 20000},
+            ),
+            create_filter_rule(
+                "attribute",
+                "Contains A_APPROVED",
+                {"scope": "case", "attribute": "concept:name", "mode": "mandatory", "values": ["A_APPROVED"]},
+            ),
+        ],
+    )
+    assert res_app["case_ids"] == ["APP_2"]
+
+
+def test_timeframe_started_in_and_finished_in_preserve_original_timezone(tmp_path):
+    xes_path = _write_bpic12_style_xes(tmp_path)
+    loaded = load_xes(xes_path)
+    log = prepare_event_log(loaded)["event_log"]
+
+    # Pastikan data_loader mempertahankan offset +01:00 asli pada event pertama APP_1
+    first_ts_app1 = log[0][0]["time:timestamp"]
+    assert first_ts_app1.isoformat().endswith("+01:00")
+    assert first_ts_app1.month == 11 and first_ts_app1.day == 1
+
+    # Started in November 2011 (zona waktu asli): APP_1 (00:15 +01:00), APP_2, APP_4 masuk; APP_3 (31 Okt) tidak
+    f_nov, res_nov = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "timeframe",
+                "Started in Nov 2011 (orig TZ)",
+                {
+                    "mode": "started_in",
+                    "start_time": "2011-11-01T00:00:00",
+                    "end_time": "2011-11-30T23:59:59",
+                    "use_original_timezone": True,
+                },
+            )
+        ],
+    )
+    assert res_nov["case_ids"] == ["APP_1", "APP_2", "APP_4"]
+    # Semua event APP_1 tetap dipertahankan termasuk event Desember
+    assert len(f_nov[0]) == 3
+
+    # Jika dipaksa pakai UTC, APP_1 (2011-10-31 23:15 UTC) keluar dari November
+    _, res_utc = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "timeframe",
+                "Started in Nov 2011 (UTC)",
+                {
+                    "mode": "started_in",
+                    "start_time": "2011-11-01T00:00:00",
+                    "end_time": "2011-11-30T23:59:59",
+                    "use_original_timezone": False,
+                },
+            )
+        ],
+    )
+    assert res_utc["case_ids"] == ["APP_2", "APP_4"]
+
+    # Rantai Started in Nov 2011 AND Finished in >= 2011-12-01 (event setelah Nov 2011) -> hanya APP_1
+    # APP_2 berakhir 2011-11-30T23:59:59.500+01:00 -> masih di dalam November 2011!
+    _, res_after_nov = apply_filter_chain(
+        log,
+        [
+            create_filter_rule(
+                "timeframe",
+                "Started in Nov 2011",
+                {
+                    "mode": "started_in",
+                    "start_time": "2011-11-01T00:00:00",
+                    "end_time": "2011-11-30T23:59:59",
+                    "use_original_timezone": True,
+                },
+            ),
+            create_filter_rule(
+                "timeframe",
+                "Finished after Nov 2011",
+                {
+                    "mode": "finished_in",
+                    "start_time": "2011-12-01T00:00:00",
+                    "end_time": None,
+                    "use_original_timezone": True,
+                },
+            ),
+        ],
+    )
+    assert res_after_nov["case_ids"] == ["APP_1"]

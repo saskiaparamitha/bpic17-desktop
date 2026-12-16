@@ -63,7 +63,11 @@ from src.contracts import (
     PreparedLogInfo,
     create_filter_rule,
 )
-from src.disco_filters import FILTER_TYPE_LABELS, describe_filter_rule
+from src.disco_filters import (
+    FILTER_TYPE_LABELS,
+    _parse_numeric_value,
+    describe_filter_rule,
+)
 from src.exporter import build_summary_rows, sanitize_file_prefix
 from src.inductive_miner import InductiveMinerWorker
 from src.model_evaluation import (
@@ -78,6 +82,7 @@ from src.workers import (
     AlphaMinerWorker,
     DiscoFilterWorker,
     ExportWorker,
+    ExportXesWorker,
     HeuristicMinerWorker,
     LoadXesWorker,
     ModelEvaluationWorker,
@@ -887,9 +892,10 @@ class MainWindow(QMainWindow):
         layout.setSpacing(10)
 
         intro = QLabel(
-            "Filter Level Case/Trace bergaya Fluxicon Disco: menyaring log secara general-purpose "
-            "berdasarkan atribut dinamis file XES aktif tanpa menghapus event dari trace utuh "
-            "(durasi cycle time selalu akurat). Anda dapat menumpuk beberapa aturan sekaligus."
+            "Filter Event Log bergaya Fluxicon Disco (Case-Level & Event-Level): menyaring log "
+            "secara general-purpose berdasarkan atribut event, atribut case (termasuk rentang numerik), "
+            "endpoints, follower/rework, performance, timeframe (zona waktu asli/UTC), atau variants. "
+            "Anda dapat menumpuk beberapa aturan sekaligus dan mengekspor sublog ke format .xes."
         )
         intro.setObjectName("InfoBanner")
         intro.setWordWrap(True)
@@ -921,6 +927,7 @@ class MainWindow(QMainWindow):
 
         self.filter_form_stack = QStackedWidget()
         self.filter_form_stack.addWidget(self._build_attr_filter_form())
+        self.filter_form_stack.addWidget(self._build_case_attr_filter_form())
         self.filter_form_stack.addWidget(self._build_endpoints_filter_form())
         self.filter_form_stack.addWidget(self._build_follower_filter_form())
         self.filter_form_stack.addWidget(self._build_performance_filter_form())
@@ -989,6 +996,9 @@ class MainWindow(QMainWindow):
         self.btn_save_snapshot = QPushButton("Simpan Snapshot ke Ekspor")
         self.btn_save_snapshot.clicked.connect(self.save_current_filter_snapshot)
         snap_row.addWidget(self.btn_save_snapshot)
+        self.btn_export_xes_filter = QPushButton("Ekspor Log Aktif (.xes)...")
+        self.btn_export_xes_filter.clicked.connect(lambda: self.export_active_log_to_xes())
+        snap_row.addWidget(self.btn_export_xes_filter)
         s_layout.addLayout(snap_row)
 
         jump_row = QHBoxLayout()
@@ -1017,19 +1027,133 @@ class MainWindow(QMainWindow):
     def _build_attr_filter_form(self) -> QWidget:
         box = QWidget()
         form = QFormLayout(box)
+
+        self.f_attr_scope = QComboBox()
+        self.f_attr_scope.addItem(
+            "Case-Level — Saring case, pertahankan seluruh event (trace utuh)", "case"
+        )
+        self.f_attr_scope.addItem(
+            "Event-Level — Saring event di dalam trace (buang trace kosong)", "event"
+        )
+        self.f_attr_scope.currentIndexChanged.connect(self._on_attr_scope_changed)
+        form.addRow("Level Filter:", self.f_attr_scope)
+
         self.f_attr_name = QComboBox()
         self.f_attr_name.currentIndexChanged.connect(self._refresh_attr_value_choices)
         form.addRow("Atribut Event:", self.f_attr_name)
 
         self.f_attr_mode = QComboBox()
-        self.f_attr_mode.addItem("Mandatory — Case memuat nilai ini (Contains)", "mandatory")
-        self.f_attr_mode.addItem("Forbidden — Kecualikan case yang memuat nilai ini", "forbidden")
         form.addRow("Mode Filter:", self.f_attr_mode)
+
+        self.f_attr_match = QComboBox()
+        self.f_attr_match.addItem("Exact Match (sama persis)", "exact")
+        self.f_attr_match.addItem("Starts with (awalan / prefix, mis. A_)", "startswith")
+        self.f_attr_match.addItem("Contains (mengandung teks)", "contains")
+        form.addRow("Pencocokan Nilai:", self.f_attr_match)
 
         self.f_attr_value = QComboBox()
         self.f_attr_value.setEditable(True)
+        if self.f_attr_value.lineEdit() is not None:
+            self.f_attr_value.lineEdit().setPlaceholderText(
+                "Pilih nilai atau ketik teks/prefix (pisahkan koma untuk beberapa nilai)..."
+            )
         form.addRow("Nilai Atribut:", self.f_attr_value)
+
+        self.f_attr_case_insensitive = QCheckBox(
+            "Abaikan perbedaan huruf besar/kecil (case-insensitive)"
+        )
+        form.addRow("", self.f_attr_case_insensitive)
+
+        self._on_attr_scope_changed()
         return box
+
+    def _on_attr_scope_changed(self) -> None:
+        scope = str(self.f_attr_scope.currentData() or "case")
+        self.f_attr_mode.clear()
+        if scope == "event":
+            self.f_attr_mode.addItem(
+                "Keep Events — Hanya pertahankan event yang cocok", "keep"
+            )
+            self.f_attr_mode.addItem(
+                "Remove Events — Buang event yang cocok", "remove"
+            )
+        else:
+            self.f_attr_mode.addItem(
+                "Mandatory — Case memuat nilai ini (Contains)", "mandatory"
+            )
+            self.f_attr_mode.addItem(
+                "Forbidden — Kecualikan case yang memuat nilai ini", "forbidden"
+            )
+
+    def _build_case_attr_filter_form(self) -> QWidget:
+        box = QWidget()
+        form = QFormLayout(box)
+
+        self.f_case_attr_name = QComboBox()
+        self.f_case_attr_name.currentIndexChanged.connect(self._refresh_case_attr_choices)
+        form.addRow("Atribut Case (Trace):", self.f_case_attr_name)
+
+        self.f_case_attr_hint = QLabel("Muat XES untuk mendeteksi atribut level case.")
+        self.f_case_attr_hint.setObjectName("SubtleMeta")
+        self.f_case_attr_hint.setWordWrap(True)
+        form.addRow("Info Nilai:", self.f_case_attr_hint)
+
+        self.f_case_attr_mode = QComboBox()
+        self.f_case_attr_mode.addItem(
+            "Rentang Numerik Inklusif (Min ≤ nilai ≤ Max)", "range"
+        )
+        self.f_case_attr_mode.addItem(
+            "Kecualikan Rentang Numerik (di luar Min..Max)", "range_exclude"
+        )
+        self.f_case_attr_mode.addItem(
+            "Teks / Kategori — Pertahankan (Keep)", "mandatory"
+        )
+        self.f_case_attr_mode.addItem(
+            "Teks / Kategori — Kecualikan (Exclude)", "forbidden"
+        )
+        self.f_case_attr_mode.currentIndexChanged.connect(self._on_case_attr_mode_changed)
+        form.addRow("Mode Filter:", self.f_case_attr_mode)
+
+        self.f_case_use_min = QCheckBox("Batas Minimum (≥)")
+        self.f_case_use_min.setChecked(True)
+        self.f_case_min_val = QDoubleSpinBox()
+        self.f_case_min_val.setRange(-1e12, 1e12)
+        self.f_case_min_val.setDecimals(2)
+        self.f_case_min_val.setValue(0.0)
+        self.f_case_use_min.toggled.connect(self._on_case_attr_mode_changed)
+        form.addRow(self.f_case_use_min, self.f_case_min_val)
+
+        self.f_case_use_max = QCheckBox("Batas Maksimum (≤)")
+        self.f_case_use_max.setChecked(True)
+        self.f_case_max_val = QDoubleSpinBox()
+        self.f_case_max_val.setRange(-1e12, 1e12)
+        self.f_case_max_val.setDecimals(2)
+        self.f_case_max_val.setValue(100000.0)
+        self.f_case_use_max.toggled.connect(self._on_case_attr_mode_changed)
+        form.addRow(self.f_case_use_max, self.f_case_max_val)
+
+        self.f_case_attr_match = QComboBox()
+        self.f_case_attr_match.addItem("Exact Match (sama persis)", "exact")
+        self.f_case_attr_match.addItem("Starts with (awalan / prefix)", "startswith")
+        self.f_case_attr_match.addItem("Contains (mengandung teks)", "contains")
+        form.addRow("Pencocokan Teks:", self.f_case_attr_match)
+
+        self.f_case_attr_value = QComboBox()
+        self.f_case_attr_value.setEditable(True)
+        form.addRow("Nilai Teks:", self.f_case_attr_value)
+
+        self._on_case_attr_mode_changed()
+        return box
+
+    def _on_case_attr_mode_changed(self) -> None:
+        mode = str(self.f_case_attr_mode.currentData() or "range")
+        is_range = mode in ("range", "range_exclude")
+        self.f_case_use_min.setEnabled(is_range)
+        self.f_case_min_val.setEnabled(is_range and self.f_case_use_min.isChecked())
+        self.f_case_use_max.setEnabled(is_range)
+        self.f_case_max_val.setEnabled(is_range and self.f_case_use_max.isChecked())
+        self.f_case_attr_match.setEnabled(not is_range)
+        self.f_case_attr_value.setEnabled(not is_range)
 
     def _build_endpoints_filter_form(self) -> QWidget:
         box = QWidget()
@@ -1111,19 +1235,39 @@ class MainWindow(QMainWindow):
         box = QWidget()
         form = QFormLayout(box)
         self.f_tf_mode = QComboBox()
-        self.f_tf_mode.addItem("Intersecting (case beririsan rentang waktu)", "intersecting")
-        self.f_tf_mode.addItem("Contained (seluruh case berada di dalam rentang)", "contained")
+        self.f_tf_mode.addItem("Intersecting — Case beririsan rentang waktu", "intersecting")
+        self.f_tf_mode.addItem("Contained — Seluruh event case berada di dalam rentang", "contained")
+        self.f_tf_mode.addItem(
+            "Started in — Event pertama di dalam rentang (semua event case dipertahankan)",
+            "started_in",
+        )
+        self.f_tf_mode.addItem(
+            "Finished in — Event terakhir di dalam rentang (semua event case dipertahankan)",
+            "finished_in",
+        )
         form.addRow("Mode Rentang:", self.f_tf_mode)
 
+        self.f_tf_use_start = QCheckBox("Mulai Dari (≥):")
+        self.f_tf_use_start.setChecked(True)
         self.f_tf_start = QDateTimeEdit()
         self.f_tf_start.setCalendarPopup(True)
         self.f_tf_start.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
-        form.addRow("Mulai Dari:", self.f_tf_start)
+        self.f_tf_use_start.toggled.connect(self.f_tf_start.setEnabled)
+        form.addRow(self.f_tf_use_start, self.f_tf_start)
 
+        self.f_tf_use_end = QCheckBox("Sampai Dengan (≤):")
+        self.f_tf_use_end.setChecked(True)
         self.f_tf_end = QDateTimeEdit()
         self.f_tf_end.setCalendarPopup(True)
         self.f_tf_end.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
-        form.addRow("Sampai Dengan:", self.f_tf_end)
+        self.f_tf_use_end.toggled.connect(self.f_tf_end.setEnabled)
+        form.addRow(self.f_tf_use_end, self.f_tf_end)
+
+        self.f_tf_orig_tz = QCheckBox(
+            "Gunakan zona waktu asli event log (tanpa konversi UTC)"
+        )
+        self.f_tf_orig_tz.setChecked(True)
+        form.addRow("", self.f_tf_orig_tz)
         return box
 
     def _build_variation_filter_form(self) -> QWidget:
@@ -1168,6 +1312,10 @@ class MainWindow(QMainWindow):
         self.btn_export_csv.setObjectName("PrimaryBtn")
         self.btn_export_csv.clicked.connect(self.export_to_csv)
         dir_layout.addWidget(self.btn_export_csv)
+
+        self.btn_export_xes = QPushButton("Ekspor Event Log Aktif (.xes)...")
+        self.btn_export_xes.clicked.connect(lambda: self.export_active_log_to_xes())
+        dir_layout.addWidget(self.btn_export_xes)
         layout.addWidget(dir_card)
 
         self.export_status_banner = QLabel(
@@ -1977,7 +2125,12 @@ class MainWindow(QMainWindow):
             (has_applied_filter or has_pending_rules) and not busy
         )
         self.btn_save_snapshot.setEnabled(has_log and not busy)
+        has_active_cases = (
+            self._active_event_log is not None and len(self._active_event_log) > 0
+        )
+        self.btn_export_xes_filter.setEnabled(has_active_cases and not busy)
         self.btn_export_csv.setEnabled(has_log and not busy)
+        self.btn_export_xes.setEnabled(has_active_cases and not busy)
         self.btn_clear_snapshots.setEnabled(len(self._saved_snapshots) > 0 and not busy)
         self.btn_run_alpha.setEnabled(has_log and not busy)
         self.btn_run_inductive.setEnabled(has_log and not busy)
@@ -2297,7 +2450,7 @@ class MainWindow(QMainWindow):
         lifecycles = self._prepared_info["unique_lifecycles"]
         event_attrs = self._loaded_info.get("event_attributes") or ["concept:name"]
 
-        # Attribute Filter dropdown
+        # Attribute Filter dropdown (event attributes)
         self.f_attr_name.blockSignals(True)
         self.f_attr_name.clear()
         ordered_attrs = ["concept:name"] + [a for a in event_attrs if a != "concept:name"]
@@ -2305,6 +2458,23 @@ class MainWindow(QMainWindow):
             self.f_attr_name.addItem(attr, attr)
         self.f_attr_name.blockSignals(False)
         self._refresh_attr_value_choices()
+
+        # Case Attribute Filter dropdown (trace attributes)
+        trace_attrs = list(self._loaded_info.get("trace_attributes") or [])
+        if not trace_attrs:
+            seen_ta: set[str] = set()
+            for tr in self._prepared_info["event_log"]:
+                seen_ta.update(getattr(tr, "attributes", {}).keys())
+            trace_attrs = sorted(seen_ta)
+        ordered_case_attrs = [a for a in trace_attrs if a != "concept:name"] + (
+            ["concept:name"] if "concept:name" in trace_attrs else []
+        )
+        self.f_case_attr_name.blockSignals(True)
+        self.f_case_attr_name.clear()
+        for attr in ordered_case_attrs:
+            self.f_case_attr_name.addItem(attr, attr)
+        self.f_case_attr_name.blockSignals(False)
+        self._refresh_case_attr_choices()
 
         # Endpoints dropdowns
         for combo in (self.f_ep_start, self.f_ep_end):
@@ -2368,23 +2538,134 @@ class MainWindow(QMainWindow):
         for val in sorted(vals):
             self.f_attr_value.addItem(val)
 
+    def _refresh_case_attr_choices(self) -> None:
+        if self._prepared_info is None:
+            return
+        attr = str(self.f_case_attr_name.currentData() or "").strip()
+        self.f_case_attr_value.clear()
+        if not attr:
+            self.f_case_attr_hint.setText("Tidak ada atribut level case terdeteksi pada log ini.")
+            return
+
+        vals: set[str] = set()
+        numeric_vals: list[float] = []
+        for idx, trace in enumerate(self._prepared_info["event_log"]):
+            raw = getattr(trace, "attributes", {}).get(attr)
+            if raw is None:
+                continue
+            num = _parse_numeric_value(raw)
+            if num is not None:
+                numeric_vals.append(num)
+            if len(vals) < 300:
+                s = str(raw).strip()
+                if s:
+                    vals.add(s)
+            if idx >= 5000 and len(vals) >= 300 and numeric_vals:
+                break
+
+        for val in sorted(vals):
+            self.f_case_attr_value.addItem(val)
+
+        if numeric_vals and attr != "concept:name":
+            lo = min(numeric_vals)
+            hi = max(numeric_vals)
+            self.f_case_attr_hint.setText(
+                f"Terdeteksi numerik (contoh rentang: {lo:,.2f} s.d. {hi:,.2f})."
+            )
+            self.f_case_min_val.setValue(lo)
+            self.f_case_max_val.setValue(hi)
+            range_idx = self.f_case_attr_mode.findData("range")
+            if range_idx >= 0:
+                self.f_case_attr_mode.setCurrentIndex(range_idx)
+        else:
+            self.f_case_attr_hint.setText(
+                f"Terdeteksi kategorikal/teks ({len(vals):,} nilai unik terdeteksi)."
+            )
+            text_idx = self.f_case_attr_mode.findData("mandatory")
+            if text_idx >= 0:
+                self.f_case_attr_mode.setCurrentIndex(text_idx)
+        self._on_case_attr_mode_changed()
+
     def _build_rule_from_current_form(self) -> FilterRule | None:
         rtype = str(self.filter_type_combo.currentData())
 
         if rtype == "attribute":
+            scope = str(self.f_attr_scope.currentData() or "case")
             attr = str(self.f_attr_name.currentData() or "concept:name")
-            mode = str(self.f_attr_mode.currentData() or "mandatory")
+            mode = str(self.f_attr_mode.currentData() or ("keep" if scope == "event" else "mandatory"))
+            match_type = str(self.f_attr_match.currentData() or "exact")
+            case_insensitive = self.f_attr_case_insensitive.isChecked()
             val = self.f_attr_value.currentText().strip()
             if not val:
                 QMessageBox.warning(self, "Nilai Kosong", "Pilih atau ketik nilai atribut terlebih dahulu.")
                 return None
             values = [v.strip() for v in val.split(",") if v.strip()]
-            mode_lbl = "Contains" if mode == "mandatory" else "Exclude"
-            return create_filter_rule(
-                "attribute",
-                f"Attribute ({mode_lbl}): {attr} ∈ {values}",
-                {"attribute": attr, "values": values, "mode": mode},
-            )
+            params: dict[str, Any] = {
+                "scope": scope,
+                "attribute": attr,
+                "values": values,
+                "mode": mode,
+                "match_type": match_type,
+                "case_insensitive": case_insensitive,
+            }
+            lbl = describe_filter_rule(create_filter_rule("attribute", "", params))
+            return create_filter_rule("attribute", lbl, params)
+
+        if rtype == "case_attribute":
+            attr = str(self.f_case_attr_name.currentData() or "").strip()
+            if not attr:
+                QMessageBox.warning(
+                    self, "Atribut Kosong", "Tidak ada atribut case yang dipilih."
+                )
+                return None
+            mode = str(self.f_case_attr_mode.currentData() or "range")
+            if mode in ("range", "range_exclude"):
+                min_v = (
+                    float(self.f_case_min_val.value())
+                    if self.f_case_use_min.isChecked()
+                    else None
+                )
+                max_v = (
+                    float(self.f_case_max_val.value())
+                    if self.f_case_use_max.isChecked()
+                    else None
+                )
+                if min_v is None and max_v is None:
+                    QMessageBox.warning(
+                        self,
+                        "Batas Kosong",
+                        "Aktifkan minimal satu batas (Minimum atau Maksimum).",
+                    )
+                    return None
+                if min_v is not None and max_v is not None and min_v > max_v:
+                    QMessageBox.warning(
+                        self,
+                        "Rentang Tidak Valid",
+                        "Batas Minimum tidak boleh lebih besar dari Batas Maksimum.",
+                    )
+                    return None
+                params = {
+                    "attribute": attr,
+                    "mode": mode,
+                    "min_value": min_v,
+                    "max_value": max_v,
+                }
+            else:
+                val = self.f_case_attr_value.currentText().strip()
+                if not val:
+                    QMessageBox.warning(
+                        self, "Nilai Kosong", "Pilih atau ketik nilai atribut case terlebih dahulu."
+                    )
+                    return None
+                values = [v.strip() for v in val.split(",") if v.strip()]
+                params = {
+                    "attribute": attr,
+                    "mode": mode,
+                    "match_type": str(self.f_case_attr_match.currentData() or "exact"),
+                    "values": values,
+                }
+            lbl = describe_filter_rule(create_filter_rule("case_attribute", "", params))
+            return create_filter_rule("case_attribute", lbl, params)
 
         if rtype == "endpoints":
             mode = str(self.f_ep_mode.currentData() or "keep")
@@ -2470,12 +2751,34 @@ class MainWindow(QMainWindow):
 
         if rtype == "timeframe":
             mode = str(self.f_tf_mode.currentData() or "intersecting")
-            st = self.f_tf_start.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
-            en = self.f_tf_end.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
-            params = {"mode": mode, "start_time": st, "end_time": en}
-            return create_filter_rule(
-                "timeframe", f"Timeframe ({mode}): {st} s.d. {en}", params
+            use_start = self.f_tf_use_start.isChecked()
+            use_end = self.f_tf_use_end.isChecked()
+            if not use_start and not use_end:
+                QMessageBox.warning(
+                    self,
+                    "Rentang Waktu Kosong",
+                    "Aktifkan minimal satu batas waktu (Mulai Dari atau Sampai Dengan).",
+                )
+                return None
+            st = (
+                self.f_tf_start.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
+                if use_start
+                else None
             )
+            en = (
+                self.f_tf_end.dateTime().toString("yyyy-MM-ddTHH:mm:ss")
+                if use_end
+                else None
+            )
+            use_orig_tz = self.f_tf_orig_tz.isChecked()
+            params = {
+                "mode": mode,
+                "start_time": st,
+                "end_time": en,
+                "use_original_timezone": use_orig_tz,
+            }
+            lbl = describe_filter_rule(create_filter_rule("timeframe", "", params))
+            return create_filter_rule("timeframe", lbl, params)
 
         if rtype == "variation":
             top_k = int(self.f_var_topk.value()) if self.f_var_use_topk.isChecked() else None
@@ -2602,9 +2905,11 @@ class MainWindow(QMainWindow):
             )
             return
         s = self._active_filter_result["summary"]
+        ev_cnt = s.get("total_events")
+        ev_part = f" | Events: {ev_cnt:,}" if ev_cnt is not None else ""
         self.filter_result_banner.setText(
             f"Hasil Filter Aktif: {s['case_count']:,} dari {s['denominator']:,} cases "
-            f"({s['percentage']:.2f}%) | Mean Cycle Time (trace utuh): "
+            f"({s['percentage']:.2f}%){ev_part} | Mean Cycle Time: "
             f"{s['mean_cycle_time_days']:.4f} hari\n"
             f"Aturan: {self._active_filter_result['rule_description']}"
         )
@@ -2910,6 +3215,70 @@ class MainWindow(QMainWindow):
     def _on_export_failed(self, error_msg: str) -> None:
         self._append_log(f"ERROR ekspor CSV: {error_msg}")
         QMessageBox.critical(self, "Kesalahan Ekspor CSV", error_msg)
+
+    def export_active_log_to_xes(self, output_path: str | Path | None = None) -> None:
+        """Mengekspor event log aktif (hasil filter atau full log) ke format XES."""
+        if self._active_event_log is None or len(self._active_event_log) == 0:
+            QMessageBox.warning(
+                self,
+                "Event Log Kosong",
+                "Tidak ada case aktif untuk diekspor ke berkas XES.",
+            )
+            return
+        if self._active_worker is not None and self._active_worker.isRunning():
+            return
+
+        target_path = str(output_path) if output_path is not None else ""
+        if not target_path:
+            base_dir = Path(self.export_dir_edit.text().strip() or "exports")
+            base_dir.mkdir(parents=True, exist_ok=True)
+            prefix = (
+                sanitize_file_prefix(self._prepared_info["file_name"])
+                if self._prepared_info
+                else "event_log"
+            )
+            suffix = "_filtered.xes" if self._applied_filter_rules else "_export.xes"
+            default_file = str((base_dir / f"{prefix}{suffix}").resolve())
+            chosen, _ = QFileDialog.getSaveFileName(
+                self,
+                "Simpan Sublog / Event Log Aktif sebagai XES",
+                default_file,
+                "Event Log XES (*.xes);;Compressed Event Log (*.xes.gz)",
+            )
+            if not chosen:
+                return
+            target_path = chosen
+
+        self._append_log(f"Mengekspor event log aktif ke XES: {target_path}")
+        self._set_busy(True, "Mengekspor XES...")
+
+        worker = ExportXesWorker(self._active_event_log, target_path, parent=self)
+        worker.status_changed.connect(self._on_worker_status)
+        worker.succeeded.connect(self._on_xes_export_succeeded)
+        worker.failed.connect(self._on_xes_export_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._active_worker = worker
+        worker.start()
+
+    def _on_xes_export_succeeded(self, written_path: Path) -> None:
+        cases_n = len(self._active_event_log) if self._active_event_log is not None else 0
+        events_n = (
+            sum(len(t) for t in self._active_event_log)
+            if self._active_event_log is not None
+            else 0
+        )
+        msg = (
+            f"Sublog XES berhasil disimpan:\n"
+            f"{written_path}\n"
+            f"({cases_n:,} cases, {events_n:,} events)"
+        )
+        self.export_status_banner.setText(msg)
+        self._append_log(f"XES diekspor: {written_path} ({cases_n:,} cases, {events_n:,} events)")
+        QMessageBox.information(self, "Ekspor XES Berhasil", msg)
+
+    def _on_xes_export_failed(self, error_msg: str) -> None:
+        self._append_log(f"ERROR ekspor XES: {error_msg}")
+        QMessageBox.critical(self, "Kesalahan Ekspor XES", error_msg)
 
     # ------------------------------------------------------------------
     # Dialogs & Cleanup

@@ -8,6 +8,7 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
+from src.data_loader import load_xes
 from src.exporter import (
     CASE_EVIDENCE_COLUMNS,
     DEFAULT_EVIDENCE_FILENAME,
@@ -17,6 +18,7 @@ from src.exporter import (
     build_case_evidence_rows,
     build_summary_rows,
     export_case_evidence_csv,
+    export_event_log_xes,
     export_results,
     export_summary_csv,
 )
@@ -294,3 +296,42 @@ def test_export_does_not_mutate_results(tmp_path):
     export_results(result, tmp_path)
     after = json.loads(json.dumps(result, default=str))
     assert after == before
+
+
+# ---------------------------------------------------------------------------
+# Ekspor Sublog XES
+# ---------------------------------------------------------------------------
+def test_export_event_log_xes_roundtrip_and_errors(tmp_path):
+    from datetime import timedelta, timezone
+    from pm4py.objects.log.obj import Event, EventLog, Trace
+
+    tz_plus1 = timezone(timedelta(hours=1))
+    log = EventLog()
+    tr = Trace(attributes={"concept:name": "CASE_X1", "AMOUNT_REQ": "15000"})
+    tr.append(
+        Event(
+            {
+                "concept:name": "A_SUBMITTED",
+                "lifecycle:transition": "COMPLETE",
+                "time:timestamp": datetime(2011, 11, 1, 0, 20, 0, tzinfo=tz_plus1),
+            }
+        )
+    )
+    log.append(tr)
+
+    # Tanpa ekstensi .xes -> otomatis ditambahkan .xes
+    written = export_event_log_xes(log, tmp_path / "sub" / "BPIC2012_A")
+    assert written.name == "BPIC2012_A.xes"
+    assert written.is_file()
+
+    reloaded = load_xes(written)
+    assert reloaded["total_cases"] == 1
+    assert reloaded["total_events"] == 1
+    assert reloaded["event_log"][0].attributes["AMOUNT_REQ"] == "15000"
+    assert reloaded["event_log"][0][0]["time:timestamp"].isoformat().endswith("+01:00")
+
+    with pytest.raises(ValueError):
+        export_event_log_xes(None, tmp_path / "none.xes")
+
+    with pytest.raises(ValueError):
+        export_event_log_xes(EventLog(), tmp_path / "empty.xes")
